@@ -1,0 +1,93 @@
+# PDF Translation Pipeline — Thiết kế hệ thống
+
+> **Nguyên tắc trung tâm:** đây **không** phải bài toán "OCR PDF rồi dịch".
+> Đây là bài toán `PDF → Structured Document (IR) → Translation → Layout Reconstruction → PDF`,
+> trong đó **Document IR là abstraction trung tâm** và là ranh giới duy nhất giữa các tầng.
+
+```
+                          ┌──────────────────────────────────────┐
+   PDF ──► Understanding ─┤            DOCUMENT IR               ├─► Translation ──► Rendering ──► PDF
+                          │  (physical layer + logical layer)    │
+                          │  không biết gì về PDF, LLM, renderer │
+                          └──────────────────────────────────────┘
+```
+
+---
+
+## Tài liệu
+
+| # | Tài liệu | Nội dung |
+|---|----------|----------|
+| 00 | [docs/00-overview.md](docs/00-overview.md) | Architecture diagram, data flow, sequence diagram, bounded contexts |
+| 01 | [docs/01-classification.md](docs/01-classification.md) | PDF inspector, feature vector, classifier, **LaTeX-origin detection** |
+| 02 | [docs/02-parsers.md](docs/02-parsers.md) | Parser hierarchy, ports, **escalation ladder theo region** |
+| 03 | [docs/03-document-ir.md](docs/03-document-ir.md) | IR schema đầy đủ, Pydantic models, provenance, versioning |
+| 04 | [docs/04-reading-order.md](docs/04-reading-order.md) | **Span-aware XY-cut**, column detection, paragraph merge, VLM reconcile |
+| 05 | [docs/05-vlm.md](docs/05-vlm.md) | Đánh giá VLM/OCR/layout trên **RTX 3060 12GB**, VRAM budget, vì sao VLM không được dịch |
+| 06 | [docs/06-translation.md](docs/06-translation.md) | Segmentation, **placeholder registry**, glossary, QA sau dịch |
+| 07 | [docs/07-rendering.md](docs/07-rendering.md) | Strategy A/B/C, **column-flow layout engine**, text-fitting, font policy |
+| 08 | [docs/08-validation.md](docs/08-validation.md) | Deterministic checks, visual/VLM validation, **Document Quality Score** |
+| 09 | [docs/09-performance.md](docs/09-performance.md) | Estimate + benchmark harness, pages/sec, VRAM, batch, concurrency |
+| 10 | [docs/10-production.md](docs/10-production.md) | Modular monolith, job state machine, **security & sandbox**, project structure |
+| 11 | [docs/11-mvp-plan.md](docs/11-mvp-plan.md) | MVP scope, 6 giai đoạn, acceptance criteria, golden corpus, rủi ro |
+| 12 | [docs/12-final-stack.md](docs/12-final-stack.md) | **Technology recommendation cuối cùng** + production evolution |
+
+## Code đã chạy được
+
+| Path | Nội dung | Test |
+|------|----------|------|
+| [app/domain/ir/](app/domain/ir/) | **Document IR**: enums, geometry, inline stream, models (Pydantic v2) | [tests/test_ir_smoke.py](tests/test_ir_smoke.py) |
+| [app/domain/ports.py](app/domain/ports.py) | Ports: Parser, Recognizer, Translator, LayoutEngine, Renderer, Validator | — |
+| [app/layout/reading_order.py](app/layout/reading_order.py) | **Span-aware XY-cut** + column detect + gộp đoạn + nối đoạn qua cột | [tests/test_reading_order.py](tests/test_reading_order.py) |
+| [app/translation/placeholders.py](app/translation/placeholders.py) | **Placeholder registry**: protect → translate → verify → restore | [tests/test_placeholders.py](tests/test_placeholders.py) |
+| [app/rendering/fitting.py](app/rendering/fitting.py) | **Column-flow layout** + thang nới lỏng + chọn chiến lược render | [tests/test_fitting.py](tests/test_fitting.py) |
+| [app/rendering/fonts.py](app/rendering/fonts.py) | Thay font + kiểm tra glyph coverage tiếng Việt | — |
+
+```bash
+python -m venv .venv && .venv/Scripts/pip install -e ".[dev]"
+pytest                    # 72 test, ~0.5 s
+lint-imports              # 6 contract kiến trúc
+```
+
+Các module còn lại trong `app/` là skeleton có docstring mô tả trách nhiệm,
+khớp với cấu trúc trong [docs/10 §5](docs/10-production.md#5-project-structure).
+
+## Kiến trúc được cưỡng chế bằng CI
+
+Sáu nguyên tắc kiến trúc không nằm ở thiện chí của dev mà ở
+`[tool.importlinter]` trong [pyproject.toml](pyproject.toml):
+
+```
+Tầng: workers -> adapters -> domain                       KEPT
+P1/P2/P3 — domain không được biết PDF, GPU, network, DB   KEPT
+P1 — Understanding không phụ thuộc Translation            KEPT
+P2 — Translation không biết PDF tồn tại                   KEPT
+P3 — Renderer chỉ nhận IR, không mở lại PDF gốc           KEPT
+Layout engine là hàm thuần — không chạm PDF               KEPT
+```
+
+## Quyết định kiến trúc (ADR ngắn)
+
+| ID | Quyết định | Lý do |
+|----|-----------|-------|
+| ADR-1 | IR hai tầng: **physical** (page/bbox/block) + **logical** (document tree) | layout và semantic là hai trục độc lập; một section trải nhiều trang, một figure "thuộc" section 3 nhưng nằm ở trang 5 |
+| ADR-2 | Escalation **theo region**, không theo document | một bảng khó không đáng để bắt cả 30 trang chạy VLM — chênh lệch chi phí ~360× |
+| ADR-3 | VLM cho **layout + thứ tự đọc + nhãn**, native parser cho **nội dung text** | text native chính xác 100%; VLM có thể hallucinate, bỏ chữ, sửa số |
+| ADR-4 | Renderer mặc định **Strategy B+**, tự động chuyển **C** khi growth vượt ngưỡng | giữ fidelity đồ hoạ mà vẫn reflow được |
+| ADR-5 | Layout engine là **column-flow**, không phải per-box fitting | per-box fitting cho ra trang mà mỗi khối một cỡ chữ |
+| ADR-6 | Translation qua **external API** ở MVP | 12GB VRAM không đủ cho VLM + LLM dịch cùng lúc; và VLM là thứ *không nên* gửi ra ngoài |
+| ADR-7 | MVP = **modular monolith**, chỉ tách 2 process: worker CPU và **model server GPU** | GPU là tài nguyên serialize; tách để model load một lần, worker vẫn stateless |
+
+## Bảy điều làm hệ thống này khác "OCR rồi dịch"
+
+1. **IR hai tầng** là nguồn sự thật duy nhất
+2. **Nội dung text là inline stream**, không phải `str` — nên bảo vệ được công thức ở mức đáng tin
+3. **VLM cho thứ tự & nhãn, native cho nội dung**
+4. **Escalation theo region**, có trần ngân sách cứng
+5. **Layout là dòng chảy theo cột**, không phải hộp cố định
+6. **Completeness dùng `min`, tổng điểm dùng trung bình nhân** — thất bại thảm hoạ không bị che
+7. **Mất mát phải thành `Issue`, không bao giờ im lặng**
+
+Chi tiết: [docs/12 §5](docs/12-final-stack.md#5-điều-quan-trọng-nhất).
+
+Bài toán gốc: [problem.md](problem.md).
