@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# Golden corpus: PDF được tải bằng script, không commit binary vào repo
+tests/golden/corpus/
+tests/golden/**/*.pdf
+
+# Artifact sinh ra khi chạy pipeline
+out/
+scratch/
+*.ir.json
+*.translated.pdf
+
+# Model weight — tải riêng, không bao giờ vào git
+models/
+*.onnx
+*.safetensors
+*.pdparams
+
+# Môi trường
+.env
+.env.*
+!.env.example
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
