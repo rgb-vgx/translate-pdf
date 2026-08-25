@@ -23,6 +23,8 @@ from typing import Sequence
 
 from app.domain.ir.enums import (
     Alignment,
+    IssueCode,
+    Severity,
     ElementType,
     PageClass,
     ParserTier,
@@ -47,6 +49,11 @@ from app.domain.ir.models import (
     TextElement,
 )
 from app.domain.ports import RawExtraction
+from app.parsers.spans import (
+    document_vocabulary,
+    join_lines as _join_lines_shared,
+    spans_to_multiline_content,
+)
 from app.parsers.pdf.tables import build_table_element
 from app.layout.reading_order import (
     LayoutBlock,
@@ -88,8 +95,16 @@ ABSTRACT_RE = re.compile(r"^\s*(A[bB][sS][tT][rR][aA][cC][tT])\s*")
 KEYWORDS_RE = re.compile(r"^\s*[Kk]eywords?\s*:?\s*")
 REFERENCE_RE = re.compile(r"^\s*(R[eE][fF][eE][rR][eE][nN][cC][eE][sS])\s*$")
 APPENDIX_RE = re.compile(r"^\s*[Aa]ppendix\s")
-FIGURE_CAPTION_RE = re.compile(r"^\s*(?:[Ff][iI][gG]\.?\s*\d+)")
-TABLE_CAPTION_RE = re.compile(r"^\s*(?:[Tt][aA][bB][lL][eE]\s*\d+)")
+#: Caption thật LUÔN có dấu phân cách sau số: "Figure 1:", "Table 3 —".
+#:
+#: Hai lỗi của bản trước, đều lộ ra trên bài NIPS 2017:
+#:   - `[Ff][iI][gG]\.?\s*\d+` KHÔNG khớp "Figure 1" (sau "Fig" là "u" chứ
+#:     không phải số hay dấu chấm) -> mọi caption hình bị bỏ sót.
+#:   - `Table\s*\d+` khớp cả câu thân bài "Table 2 summarizes our results..."
+#:     -> đoạn văn bị gán nhầm thành caption.
+_CAPTION_TAIL = r"\s*\d+(?:\.\d+)?\s*[:.–—-]"
+FIGURE_CAPTION_RE = re.compile(rf"^\s*(?:Fig(?:ure)?)\.?{_CAPTION_TAIL}", re.I)
+TABLE_CAPTION_RE = re.compile(rf"^\s*(?:Table|Bảng){_CAPTION_TAIL}", re.I)
 EQUATION_NUMBER_RE = re.compile(r"\(\s*\d+(?:\.\d+)*\s*\)\s*$")
 AUTHOR_AFFIL_RE = re.compile(r"[@]|(?:University|Institute|Laboratory|Inc\.|Corp\.|Ltd\.)")
 
@@ -320,7 +335,11 @@ def raw_blocks_to_layout_blocks(raw: RawExtraction, *, include_images: bool = Tr
                 continue
             out.append(
                 LayoutBlock(
-                    id=f"p{raw.page}_img_{bidx}",
+                    # Cùng lược đồ id với block text: "p{trang}_b{chỉ số block}".
+                    # Chỉ số block trong id là thứ vòng dựng element dùng để tra
+                    # ngược raw.blocks. Dùng "_img_" như trước thì regex tra
+                    # không khớp, raw_idx = -1, và MỌI HÌNH bị bỏ im lặng.
+                    id=f"p{raw.page}_b{bidx}",
                     bbox=bbox,
                     text="",
                     kind="figure",
@@ -614,6 +633,52 @@ _REF_HEADING = re.compile(
 _AFTER_REF_HEADING = re.compile(r"^\s*(appendix|phụ\s+lục|supplementary)\b", re.I)
 
 
+CAPTION_MAX_GAP_PT = 90.0
+"""Caption cách hình/bảng xa hơn ngưỡng này thì không phải của nó."""
+
+
+def _anchor_captions(elements: dict) -> None:
+    """Gắn caption với hình/bảng gần nhất theo quy ước LaTeX.
+
+    Quy ước chuẩn: caption của FIGURE nằm DƯỚI, caption của TABLE nằm TRÊN
+    (docs/03 §7). Chọn sai chiều thì caption "Figure 1" dính vào bảng ở trên nó.
+
+    Không gắn được thì ghi Issue chứ không im lặng bỏ qua — caption mồ côi là
+    dấu hiệu hình đã bị mất ở đâu đó.
+    """
+    captions = [e for e in elements.values() if e.type is ElementType.CAPTION]
+    targets = [e for e in elements.values()
+               if e.type in (ElementType.FIGURE, ElementType.TABLE)]
+    if not captions:
+        return
+
+    for cap in captions:
+        text = (cap.text or "").strip().lower()
+        want_table = text.startswith("table") or text.startswith("bảng")
+        want_kind = ElementType.TABLE if want_table else ElementType.FIGURE
+
+        best, best_gap = None, CAPTION_MAX_GAP_PT
+        for t in targets:
+            if t.page != cap.page or t.type is not want_kind:
+                continue
+            if t.bbox.horizontal_overlap(cap.bbox) < 0.25:
+                continue
+            # table: caption ở TRÊN; figure: caption ở DƯỚI
+            gap = (t.bbox.y0 - cap.bbox.y1) if want_table else (cap.bbox.y0 - t.bbox.y1)
+            if -4.0 <= gap < best_gap:
+                best, best_gap = t, gap
+
+        if best is None:
+            cap.issues.append(
+                Issue(code=IssueCode.CAPTION_UNANCHORED, severity=Severity.INFO,
+                      element_id=cap.id, page=cap.page,
+                      message=f"không tìm được {want_kind.value} cho caption")
+            )
+            continue
+        cap.anchor_id = best.id
+        best.caption_id = cap.id
+
+
 def _regroup_reference_entries(elements: dict, pages: list) -> None:
     """Gom lại mục tham khảo: một entry = một tài liệu được trích dẫn.
 
@@ -903,6 +968,7 @@ def _block_to_elements(
     is_marginal: bool,
     is_first_page: bool,
     page_center_x: float,
+    vocabulary: set[str] | None = None,
 ) -> tuple[list[Element], int]:
     """Chuyển một text block PyMuPDF thành list Element (có thể nhiều paragraph)."""
     elements: list[Element] = []
@@ -973,7 +1039,7 @@ def _block_to_elements(
                       ElementType.TITLE, ElementType.AUTHOR, ElementType.ABSTRACT,
                       ElementType.KEYWORDS, ElementType.HEADER, ElementType.FOOTER,
                       ElementType.PAGE_NUMBER, ElementType.CAPTION):
-        content = _spans_to_inline_content(all_spans)
+        content = spans_to_multiline_content(all_spans, vocabulary=vocabulary)
         element_id = f"p{page}_elem_{order}"
         elem = TextElement(
             id=element_id,
@@ -1023,7 +1089,7 @@ def _block_to_elements(
 
     # For headings: keep as single element
     if block_type is ElementType.HEADING:
-        content = _spans_to_inline_content(all_spans)
+        content = spans_to_multiline_content(all_spans, vocabulary=vocabulary)
         element_id = f"p{page}_elem_{order}"
         elem = TextElement(
             id=element_id,
@@ -1062,7 +1128,7 @@ def _block_to_elements(
                 # "or" + "convolutional" = "orconvolutional". Với từ bị ngắt bằng
                 # gạch nối cuối dòng thì phải ghép LẠI thành một từ — TeX ngắt
                 # rất nhiều, để nguyên sẽ có "Convolu- tional" trong bản dịch.
-                _join_lines(content, line.text)
+                _join_lines_shared(content, line.text, vocabulary)
 
             # Tra span theo DANH TÍNH của dòng, không phải theo toạ độ.
             #
@@ -1253,6 +1319,16 @@ def build_ir(
 
     table_regions = table_regions or {}
 
+    # Từ vựng của chính tài liệu, dùng để phân biệt gạch nối ngắt dòng với gạch
+    # nối của từ ghép thật. Xem app/parsers/spans.py::join_lines.
+    vocabulary = document_vocabulary(
+        "".join(sp.get("text", "") for sp in ln.get("spans", []))
+        for raw in raw_pages
+        for b in raw.blocks
+        if b.get("type") == "text"
+        for ln in b.get("lines", [])
+    )
+
     for page_idx, raw in enumerate(raw_pages):
         blocks = raw_blocks_to_layout_blocks(raw)
         page_w = raw.size.width
@@ -1300,7 +1376,7 @@ def build_ir(
             if block.get("type") == "image":
                 asset_id = block.get("asset_id", f"p{raw.page}_img_{raw_idx}")
                 fig = FigureElement(
-                    id=asset_id,
+                    id=f"{asset_id}_fig",
                     page=raw.page,
                     bbox=ob.bbox,
                     reading_order=reading_order,
@@ -1318,6 +1394,7 @@ def build_ir(
             is_marg = ob.id in marginal_ids
             elements, new_order = _block_to_elements(
                 block, raw.page, page_w, page_h, reading_order,
+                vocabulary=vocabulary,
                 body_font_size=body_font_size,
                 is_marginal=is_marg,
                 is_first_page=is_first_page,
@@ -1395,6 +1472,8 @@ def build_ir(
             scanned_page_ratio=0.0,
         )
 
+    _anchor_captions(all_elements)
+
     # Gộp mục tham khảo trước khi dựng cây logical: cây cần biết đâu là
     # REFERENCES, và việc đó chỉ đúng sau khi các mục đã được nhận diện.
     _regroup_reference_entries(all_elements, all_pages)
@@ -1407,7 +1486,7 @@ def build_ir(
         profile=profile,
         pages=all_pages,
         elements=all_elements,
-        assets={},
+        assets={a.id: a for raw in raw_pages for a in raw.images},
         issues=global_issues,
         logical_root=logical_root,
     )

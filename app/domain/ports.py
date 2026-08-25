@@ -13,7 +13,7 @@ bằng quy ước:
         -> PdfRenderer.render() nhận DocumentIR + LayoutPlan, không nhận đường dẫn PDF gốc
            (nền trang, nếu cần, đi vào dưới dạng Asset do Understanding sinh ra)
 
-Module này KHÔNG import fitz, torch, httpx, boto3. Nếu một ngày nào đó nó import,
+Module này KHÔNG import pymupdf, torch, httpx, boto3. Nếu một ngày nào đó nó import,
 CI sẽ fail (xem docs/00-overview.md §5).
 """
 

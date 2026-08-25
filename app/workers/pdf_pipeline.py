@@ -22,7 +22,7 @@ import json
 from pathlib import Path
 from typing import Sequence
 
-import fitz
+import pymupdf
 
 from app.domain.ir.enums import (
     NON_TRANSLATABLE_TYPES,
@@ -92,7 +92,7 @@ def run_pipeline(
     # ---------------------------------------------------------------
     # 2. Mở PDF
     # ---------------------------------------------------------------
-    doc = fitz.open(input_pdf)
+    doc = pymupdf.open(input_pdf)
     src = PyMuPDFPageSource(doc)
     extractor = PyMuPDFExtractor()
 
@@ -290,7 +290,7 @@ def run_pipeline(
     print("🎨 Rendering...")
 
     doc.close()
-    source_for_render = fitz.open(input_pdf)
+    source_for_render = pymupdf.open(input_pdf)
 
     if use_strategy_b:
         renderer = StrategyBRenderer()

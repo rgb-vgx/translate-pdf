@@ -90,7 +90,9 @@ name = "P1/P2/P3 — domain không được biết PDF, GPU, network hay DB"
 type = "forbidden"
 source_modules = ["app.domain", "app.layout"]
 forbidden_modules = [
-    "fitz", "pypdfium2", "pikepdf", "reportlab",
+    # "fitz" là alias cũ của "pymupdf" — cấm cả hai, nếu không chỉ cần đổi tên
+    # import là lách qua được contract.
+    "fitz", "pymupdf", "pypdfium2", "pikepdf", "reportlab",
     "torch", "paddle", "transformers",
     "httpx", "requests", "boto3", "sqlalchemy", "redis",
 ]
@@ -105,7 +107,7 @@ forbidden_modules = ["app.translation", "app.rendering"]
 name = "P2 — Translation không biết PDF tồn tại"
 type = "forbidden"
 source_modules = ["app.translation"]
-forbidden_modules = ["app.parsers", "app.rendering", "fitz", "pypdfium2"]
+forbidden_modules = ["app.parsers", "app.rendering", "fitz", "pymupdf", "pypdfium2"]
 
 [[tool.importlinter.contracts]]
 name = "P3 — Renderer chỉ nhận IR, không mở lại PDF gốc"
@@ -123,4 +125,4 @@ forbidden_modules = ["fitz", "pymupdf", "pypdfium2", "app.parsers"]
 name = "Layout engine là hàm thuần — không chạm PDF"
 type = "forbidden"
 source_modules = ["app.rendering.fitting", "app.rendering.engine"]
-forbidden_modules = ["fitz", "pypdfium2", "reportlab", "pikepdf"]
+forbidden_modules = ["fitz", "pymupdf", "pypdfium2", "reportlab", "pikepdf"]

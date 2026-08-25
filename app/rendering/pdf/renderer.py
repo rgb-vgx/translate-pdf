@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 import glob as _glob
 
-import pymupdf as fitz
+import pymupdf
 
 from app.domain.ir.enums import NON_TRANSLATABLE_TYPES
 from app.domain.ir.inline import plain_text
@@ -88,7 +88,7 @@ def font_covers_vietnamese(path: str, probe: str = VIETNAMESE_PROBE) -> bool:
     (docs/07-rendering.md §5).
     """
     try:
-        font = fitz.Font(fontfile=path)
+        font = pymupdf.Font(fontfile=path)
     except Exception:  # noqa: BLE001 — file font hỏng thì coi như không dùng được
         return False
     try:
@@ -147,7 +147,7 @@ def _get_font() -> tuple[str | None, str, str]:
 
 def _render_ir(
     ir: DocumentIR,
-    source_doc: fitz.Document,
+    source_doc: pymupdf.Document,
     cfg: RenderConfig,
     output_path: str,
     font_overrides: dict[str, str] | None = None,
@@ -172,7 +172,7 @@ def _render_ir(
     has_font = font_path is not None and os.path.isfile(font_path)  # type: ignore[arg-type]
 
     # Clone document
-    output = fitz.open()
+    output = pymupdf.open()
     output.insert_pdf(source_doc)
 
     elements = sorted(ir.elements.values(), key=lambda e: e.reading_order)
@@ -218,10 +218,10 @@ def _render_ir(
 
         # Vòng 2: redact text gốc
         for e, txt in page_items:
-            page.add_redact_annot(fitz.Rect(
+            page.add_redact_annot(pymupdf.Rect(
                 e.bbox.x0, e.bbox.y0, e.bbox.x1, e.bbox.y1,
             ))
-        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
+        page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
 
         # Vòng 3: vẽ text dịch
         for e, txt in page_items:
@@ -238,7 +238,7 @@ def _render_ir(
 
             try:
                 page.insert_text(
-                    point=fitz.Point(e.bbox.x0, e.bbox.y0 + font_size * 0.9),
+                    point=pymupdf.Point(e.bbox.x0, e.bbox.y0 + font_size * 0.9),
                     text=txt,
                     fontsize=font_size,
                     fontname=resolved_name,
@@ -248,7 +248,7 @@ def _render_ir(
             except Exception:
                 try:
                     page.insert_text(
-                        point=fitz.Point(e.bbox.x0, e.bbox.y0 + font_size * 0.9),
+                        point=pymupdf.Point(e.bbox.x0, e.bbox.y0 + font_size * 0.9),
                         text=txt,
                         fontsize=font_size,
                         fontname="helv",
@@ -274,7 +274,7 @@ class StrategyARenderer:
         plan: LayoutPlan | None = None,
         cfg: RenderConfig | None = None,
         output_path: str = "translated.pdf",
-        source_doc: fitz.Document | None = None,
+        source_doc: pymupdf.Document | None = None,
         font_overrides: dict[str, str] | None = None,
     ) -> RenderReport:
         if source_doc is None:
@@ -294,7 +294,7 @@ class StrategyBRenderer:
         plan: LayoutPlan | None = None,
         cfg: RenderConfig | None = None,
         output_path: str = "translated.pdf",
-        source_doc: fitz.Document | None = None,
+        source_doc: pymupdf.Document | None = None,
         font_overrides: dict[str, str] | None = None,
     ) -> RenderReport:
         if source_doc is None:

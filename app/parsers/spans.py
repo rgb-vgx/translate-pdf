@@ -15,6 +15,8 @@ loại sẽ đọc một chuỗi khác chuỗi được render.
 
 from __future__ import annotations
 
+import re
+
 from app.domain.ir.geometry import BBox
 from app.domain.ir.inline import Inline, InlineText, TextStyle
 
@@ -111,14 +113,50 @@ def _default_style(span: dict) -> TextStyle:
     )
 
 
-def join_lines(content: list[Inline], next_line_text: str) -> None:
+_TOKEN_RE = re.compile(r"[A-Za-z]{3,}")
+
+NBSP = " "
+
+
+def document_vocabulary(lines) -> set[str]:
+    """Tập từ ĐỨNG RIÊNG trong tài liệu. Xem join_lines() để biết dùng làm gì.
+
+    Nhận TỪNG DÒNG chứ không nhận cả trang, và BỎ token cuối của dòng kết thúc
+    bằng gạch nối — vì token đó chính là nửa từ bị ngắt.
+
+    Không bỏ thì từ vựng tự nhiễm: dòng "...sequence transduc-" nạp "transduc"
+    vào vocabulary, rồi join_lines thấy "transduc" có trong vocabulary và tưởng
+    đó là từ ghép thật -> giữ gạch -> "transduc-tion". Lỗi tự củng cố chính nó.
+    """
+    vocab: set[str] = set()
+    for line in lines:
+        text = line.rstrip()
+        if text.endswith(_SOFT_HYPHENS):
+            text = text[:-1]
+            toks = _TOKEN_RE.findall(text)
+            toks = toks[:-1]  # nửa từ bị ngắt
+        else:
+            toks = _TOKEN_RE.findall(text)
+        vocab.update(w.lower() for w in toks)
+    return vocab
+
+
+def join_lines(
+    content: list[Inline], next_line_text: str, vocabulary: set[str] | None = None
+) -> None:
     """Nối dòng kế tiếp vào `content` (mutate) với dấu phân cách đúng.
 
-      - dòng trước kết thúc bằng gạch nối + dòng sau bắt đầu chữ thường
-        -> một từ bị ngắt: BỎ gạch nối, nối liền
-      - còn lại -> chèn một dấu cách
+    Bài toán khó: gạch nối cuối dòng mang HAI nghĩa, và text không phân biệt được.
 
-    TeX hyphenate 8-20% số dòng, bỏ bước này sẽ rải "Convolu- tional" khắp bản dịch.
+        "transduc-" + "tion"     -> TeX ngắt từ   -> bỏ gạch:  "transduction"
+        "sequence-" + "aligned"  -> từ ghép THẬT  -> giữ gạch: "sequence-aligned"
+
+    Bỏ gạch vô điều kiện tạo ra "sequencealigned", "multihead" — sai chính tả và
+    hỏng thuật ngữ. Giữ gạch vô điều kiện tạo ra "transduc- tion".
+
+    Phân biệt bằng CHÍNH TÀI LIỆU: nếu phần bên trái từng xuất hiện như một từ
+    đứng riêng ở chỗ khác ("sequence" có, "transduc" không) thì đó là từ ghép
+    thật. Rẻ, không cần từ điển, và tự thích nghi với thuật ngữ từng ngành.
     """
     last_text = next(
         (r for r in reversed(content) if isinstance(r, InlineText) and r.text), None
@@ -128,12 +166,42 @@ def join_lines(content: list[Inline], next_line_text: str) -> None:
 
     stripped = last_text.text.rstrip()
     nxt = next_line_text.lstrip()
+
     if stripped.endswith(_SOFT_HYPHENS) and len(stripped) > 1 and nxt[:1].islower():
-        last_text.text = stripped[:-1]
+        left = _TOKEN_RE.findall(stripped[:-1])
+        head = left[-1].lower() if left else ""
+        if vocabulary and head and head in vocabulary:
+            last_text.text = stripped        # từ ghép thật: giữ gạch
+        else:
+            last_text.text = stripped[:-1]   # gạch do ngắt dòng: bỏ đi
         return
 
-    if not last_text.text.endswith((" ", " ")):
+    if not last_text.text.endswith((" ", NBSP)):
         content.append(InlineText(text=" "))
+
+
+def spans_to_multiline_content(
+    spans: list[dict], *, vocabulary: set[str] | None = None, style_of=None
+) -> list[Inline]:
+    """Như spans_to_inline_content nhưng XỬ LÝ NHIỀU DÒNG.
+
+    Cần hàm riêng vì spans_to_inline_content chỉ chèn dấu cách khi có khoảng hở
+    NGANG. Sang dòng mới thì x quay về lề trái nên hiệu số âm, không dấu cách nào
+    được chèn, và các dòng dính vào nhau:
+
+        "Niki Parmar*" + "Google Research" + "nikip@google.com"
+            -> "Niki Parmar*Google Researchnikip@google.com"
+
+    Ảnh hưởng mọi block giữ nguyên khối: title, author, abstract, caption,
+    reference_entry.
+    """
+    lines = cluster_by_baseline(spans)
+    content: list[Inline] = []
+    for i, line in enumerate(lines):
+        if i:
+            join_lines(content, "".join(s.get("text", "") for s in line), vocabulary)
+        content.extend(spans_to_inline_content(line, style_of))
+    return content
 
 
 # --------------------------------------------------------------------------- #

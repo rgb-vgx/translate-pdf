@@ -10,7 +10,7 @@ Vì sao nhận RawExtraction chứ không phải PageSource:
   - PageSource chỉ hứa page_count/page_size/render/crop. Muốn lấy span và font
     từ nó, phiên bản trước phải thò tay vào `src.doc` rồi gọi thẳng
     `page.get_text("dict")` — domain khi đó phụ thuộc vào FORMAT DỮ LIỆU của
-    PyMuPDF. import-linter không bắt được (không có `import fitz`), nên đó là
+    PyMuPDF. import-linter không bắt được (không có `import pymupdf`), nên đó là
     lách qua contract chứ không phải tôn trọng nó.
 
   - RawExtraction là kiểu của domain, do adapter tier 1 sinh ra, và caller LUÔN

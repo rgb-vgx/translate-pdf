@@ -1,6 +1,6 @@
 """Document IR — abstraction trung tâm.
 
-Tầng này thuần Pydantic: KHÔNG import fitz, torch, httpx, boto3, sqlalchemy.
+Tầng này thuần Pydantic: KHÔNG import pymupdf, torch, httpx, boto3, sqlalchemy.
 Ràng buộc được cưỡng chế bằng import-linter trong CI (xem docs/00-overview.md §5).
 """
 

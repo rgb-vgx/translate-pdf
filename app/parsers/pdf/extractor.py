@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Sequence
 
-import fitz
+import pymupdf
 
 from app.domain.ir.enums import ParserTier
 from app.domain.ir.geometry import BBox, Size
@@ -26,21 +27,21 @@ from app.domain.ports import ImageRef, NativeExtractor, PageSource, RawExtractio
 
 @dataclass
 class PyMuPDFPageSource:
-    """Wrapper quanh fitz.Document implement PageSource protocol.
+    """Wrapper quanh pymupdf.Document implement PageSource protocol.
 
     Cho phép NativeExtractor làm việc qua interface abstract, không biết
     trực tiếp về fitz (P1).
     """
 
-    doc: fitz.Document
+    doc: pymupdf.Document
 
     def __post_init__(self) -> None:
         # Truyền nhầm đường dẫn thay vì Document làm page_count() trả về len(str)
         # rồi vỡ ở tận .rect — báo lỗi ngay tại đây rẻ hơn nhiều.
         if isinstance(self.doc, (str, bytes)):
             raise TypeError(
-                "PyMuPDFPageSource nhận fitz.Document, không phải đường dẫn. "
-                "Dùng: PyMuPDFPageSource(fitz.open(path))"
+                "PyMuPDFPageSource nhận pymupdf.Document, không phải đường dẫn. "
+                "Dùng: PyMuPDFPageSource(pymupdf.open(path))"
             )
 
     def page_count(self) -> int:
@@ -53,15 +54,15 @@ class PyMuPDFPageSource:
 
     def render(self, index: int, dpi: int = 150) -> ImageRef:
         p = self.doc[index]
-        mat = fitz.Matrix(dpi / 72, dpi / 72)
+        mat = pymupdf.Matrix(dpi / 72, dpi / 72)
         pix = p.get_pixmap(matrix=mat)
         w, h = pix.width, pix.height
         return ImageRef(uri=f"page_{index}.png", width=w, height=h, dpi=dpi)
 
     def crop(self, index: int, bbox: BBox, dpi: int = 150) -> ImageRef:
         p = self.doc[index]
-        rect = fitz.Rect(bbox.x0, bbox.y0, bbox.x1, bbox.y1)
-        mat = fitz.Matrix(dpi / 72, dpi / 72)
+        rect = pymupdf.Rect(bbox.x0, bbox.y0, bbox.x1, bbox.y1)
+        mat = pymupdf.Matrix(dpi / 72, dpi / 72)
         pix = p.get_pixmap(matrix=mat, clip=rect)
         w, h = pix.width, pix.height
         return ImageRef(uri=f"page_{index}_crop.png", width=w, height=h, dpi=dpi)
@@ -72,10 +73,24 @@ class PyMuPDFExtractor:
 
     tier = ParserTier.NATIVE
 
-    def __init__(self, flag_bold: bool = True, flag_italic: bool = True, flag_mono: bool = True):
+    def __init__(
+        self,
+        flag_bold: bool = True,
+        flag_italic: bool = True,
+        flag_mono: bool = True,
+        asset_dir: str | Path | None = None,
+    ):
+        """asset_dir: nơi ghi bytes ảnh. None = không ghi, Asset chỉ mang metadata.
+
+        Có ghi thật thì DOCX/PDF mới nhúng lại được hình; không có thì hình chỉ
+        còn là chỗ trống có tên.
+        """
         self._flag_bold = flag_bold
         self._flag_italic = flag_italic
         self._flag_mono = flag_mono
+        self._asset_dir = Path(asset_dir) if asset_dir else None
+        if self._asset_dir:
+            self._asset_dir.mkdir(parents=True, exist_ok=True)
 
     def extract(self, src: PageSource, page: int) -> RawExtraction:
         # Lấy size từ PageSource protocol
@@ -89,8 +104,13 @@ class PyMuPDFExtractor:
 
         p = doc[page]
 
-        # Lấy text blocks ở dạng dict
-        text_dict = p.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)
+        # TEXTFLAGS_DICT là bộ cờ MẶC ĐỊNH của get_text("dict").
+        #
+        # Truyền flags tường minh sẽ GHI ĐÈ toàn bộ mặc định — bản trước dùng
+        # flags=TEXT_PRESERVE_WHITESPACE nên vô tình tắt TEXT_PRESERVE_IMAGES,
+        # và mọi block ảnh biến mất. Hệ quả: IR không có FigureElement nào, và
+        # bản DOCX/PDF xuất ra mất sạch hình — im lặng, không lỗi nào.
+        text_dict = p.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT)
         blocks: list[dict] = []
         images: list[Asset] = []
         drawings: list[dict] = []
@@ -144,12 +164,15 @@ class PyMuPDFExtractor:
 
             elif btype == 1:  # image block
                 img = block
+                asset_id = f"p{page}_img_{len(images)}"
+                uri = self._write_image(doc, p, img, asset_id)
                 asset = Asset(
-                    id=f"p{page}_img_{img.get('number', len(images))}",
+                    id=asset_id,
                     kind="image",
-                    uri=f"p{page}_img_{len(images)}.png",
+                    uri=uri or f"{asset_id}.png",
                     width=int(img.get("width", 0)),
                     height=int(img.get("height", 0)),
+                    bytes=len(img.get("image", b"")) or None,
                 )
                 images.append(asset)
                 blocks.append({
@@ -185,10 +208,37 @@ class PyMuPDFExtractor:
             garbled_ratio=garbled_ratio(page_text),
         )
 
+    def _write_image(self, doc, page, block: dict, asset_id: str) -> str | None:
+        """Ghi bytes ảnh ra đĩa, trả về đường dẫn.
+
+        Ưu tiên bytes gốc trong block (giữ nguyên chất lượng, không re-encode).
+        Nếu không có thì render lại vùng ảnh — chậm hơn nhưng vẫn ra hình.
+        """
+        if self._asset_dir is None:
+            return None
+        try:
+            data = block.get("image")
+            ext = (block.get("ext") or "png").lower()
+            if data:
+                out = self._asset_dir / f"{asset_id}.{ext}"
+                out.write_bytes(data)
+                return str(out)
+
+            bbox = block.get("bbox")
+            if not bbox:
+                return None
+            clip = pymupdf.Rect(*bbox)
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), clip=clip)
+            out = self._asset_dir / f"{asset_id}.png"
+            pix.save(str(out))
+            return str(out)
+        except Exception:  # noqa: BLE001 — ảnh hỏng không được làm chết cả trang
+            return None
+
     # -- chất lượng font -------------------------------------------------- #
 
     @staticmethod
-    def _font_quality(doc: "fitz.Document", page: "fitz.Page") -> dict[str, tuple[bool, bool]]:
+    def _font_quality(doc: "pymupdf.Document", page: "pymupdf.Page") -> dict[str, tuple[bool, bool]]:
         """basefont (đã bỏ prefix subset) -> (map được sang Unicode, là Type3).
 
         QUAN TRỌNG — thiếu `ToUnicode` KHÔNG đồng nghĩa với text hỏng:

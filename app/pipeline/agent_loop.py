@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
 
-import fitz
+import pymupdf
 
 from app.domain.ir.enums import NON_TRANSLATABLE_TYPES, ElementType, IssueCode, Severity
 from app.domain.ir.inline import InlineText, plain_text
@@ -124,7 +124,7 @@ def _render_page_images(
     if out_dir is None:
         out_dir = tempfile.mkdtemp(prefix="vlm_img_")
 
-    doc = fitz.open(pdf_path)
+    doc = pymupdf.open(pdf_path)
     result = {}
     for pno in pages:
         if pno >= doc.page_count:
@@ -286,7 +286,7 @@ class AgentLoopPipeline:
         """Chạy pipeline từ đầu (inspect → extract → translate → render)."""
         cfg = state.config
         input_pdf = state.input_pdf
-        doc = fitz.open(input_pdf)
+        doc = pymupdf.open(input_pdf)
         src = PyMuPDFPageSource(doc)
         extractor = PyMuPDFExtractor()
 
@@ -296,7 +296,7 @@ class AgentLoopPipeline:
 
         # --- Extract ---
         # Extract TRƯỚC inspect: Inspector nhận RawExtraction (kiểu của domain)
-        # thay vì thò tay vào fitz.Document. Đổi lại còn bỏ được một lượt duyệt
+        # thay vì thò tay vào pymupdf.Document. Đổi lại còn bỏ được một lượt duyệt
         # toàn tài liệu.
         print("\n🔍 Extracting text...")
         raw_pages = []
@@ -512,7 +512,7 @@ class AgentLoopPipeline:
                 use_strategy_b = False
                 state.strategy = "A"
 
-        source_for_render = fitz.open(input_pdf)
+        source_for_render = pymupdf.open(input_pdf)
 
         if use_strategy_b:
             renderer = StrategyBRenderer()
