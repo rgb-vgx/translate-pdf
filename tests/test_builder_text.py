@@ -17,9 +17,12 @@ import pytest  # noqa: E402
 from app.domain.ir.enums import ElementType  # noqa: E402
 from app.domain.ir.geometry import BBox  # noqa: E402
 from app.domain.ir.inline import InlineText, plain_text  # noqa: E402
+from app.domain.ir.models import FigureElement, SourceRef, TextElement  # noqa: E402
+from app.domain.ir.enums import ParserTier  # noqa: E402
 from app.layout.reading_order import LineBlock  # noqa: E402
 from app.parsers.builder import (  # noqa: E402
     HEADING_TITLED_RE,
+    _relabel_subfigure_captions,
     _infer_heading_level,
     _join_lines,
     _looks_like_section_title,
@@ -188,6 +191,72 @@ def test_table_rows_are_not_headings(title: str) -> None:
 )
 def test_real_section_titles_pass(title: str) -> None:
     assert _looks_like_section_title(title)
+
+
+# --------------------------------------------------------------------------- #
+# Nhãn hình con
+# --------------------------------------------------------------------------- #
+
+
+_SRC = SourceRef(tier=ParserTier.NATIVE, parser="pymupdf", version="1.28")
+
+
+def _text_el(eid: str, text: str, box, etype=ElementType.LIST_ITEM) -> TextElement:
+    return TextElement(
+        id=eid, type=etype, page=1, bbox=BBox(x0=box[0], y0=box[1], x1=box[2], y1=box[3]),
+        reading_order=0, content=[InlineText(text=text)], source_ref=_SRC,
+    )
+
+
+def _figure_el(eid: str, box) -> FigureElement:
+    return FigureElement(
+        id=eid, page=1, bbox=BBox(x0=box[0], y0=box[1], x1=box[2], y1=box[3]),
+        reading_order=0, source_ref=_SRC,
+    )
+
+
+def test_subfigure_label_under_a_figure_becomes_caption() -> None:
+    """"(a) Without AI assistance" trùng dạng dấu đầu dòng chữ cái.
+
+    Nhận nhầm thành mục danh sách thì Word thụt lề nó như một danh sách trôi
+    nổi ngay dưới hình. Phân biệt bằng ngữ cảnh: nó ngắn và nằm sát dưới hình.
+    """
+    els = {
+        "fig": _figure_el("fig", (318, 84, 558, 216)),
+        "cap": _text_el("cap", "(a) Without AI assistance", (393, 223, 483, 231)),
+    }
+    _relabel_subfigure_captions(els)
+    assert els["cap"].type is ElementType.CAPTION
+
+
+def test_real_lettered_list_item_is_left_alone() -> None:
+    """Không có hình ngay trên -> vẫn là mục danh sách."""
+    els = {"item": _text_el("item", "(a) the first option to consider", (72, 400, 294, 412))}
+    _relabel_subfigure_captions(els)
+    assert els["item"].type is ElementType.LIST_ITEM
+
+
+def test_long_text_under_a_figure_is_not_a_subfigure_label() -> None:
+    els = {
+        "fig": _figure_el("fig", (318, 84, 558, 216)),
+        "item": _text_el(
+            "item",
+            "(a) a genuinely long list item that continues well past any plausible "
+            "sub-figure label length",
+            (318, 223, 558, 231),
+        ),
+    }
+    _relabel_subfigure_captions(els)
+    assert els["item"].type is ElementType.LIST_ITEM
+
+
+def test_label_far_below_the_figure_is_not_relabelled() -> None:
+    els = {
+        "fig": _figure_el("fig", (318, 84, 558, 216)),
+        "item": _text_el("item", "(a) Without AI assistance", (318, 400, 483, 412)),
+    }
+    _relabel_subfigure_captions(els)
+    assert els["item"].type is ElementType.LIST_ITEM
 
 
 if __name__ == "__main__":

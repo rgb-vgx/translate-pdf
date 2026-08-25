@@ -60,6 +60,7 @@ from app.layout.reading_order import (
     LineBlock,
     detect_columns,
     detect_marginalia,
+    is_list_item,
     merge_lines_into_paragraphs,
     order_page,
 )
@@ -788,6 +789,44 @@ CAPTION_MAX_GAP_PT = 90.0
 """Caption cách hình/bảng xa hơn ngưỡng này thì không phải của nó."""
 
 
+SUBFIGURE_CAPTION_MAX_CHARS = 80
+SUBFIGURE_CAPTION_GAP_PT = 14.0
+
+_SUBFIGURE_LABEL_RE = re.compile(r"^\s*\(?([a-z])[).]\s+\S")
+
+
+def _relabel_subfigure_captions(elements: dict) -> None:
+    """Nhãn hình con — "(a) Without AI assistance" — là CAPTION, không phải mục
+    danh sách.
+
+    Chúng bắt đầu bằng "(a)", trùng dạng với dấu đầu dòng chữ cái, nên bộ dò
+    danh sách nhận nhầm và Word thụt lề chúng như một danh sách trôi nổi ngay
+    dưới hình.
+
+    Phân biệt bằng NGỮ CẢNH chứ không bằng chữ: nhãn hình con ngắn và nằm sát
+    ngay dưới một hình. Mục danh sách "(a) ..." thật thì không có hình ngay
+    phía trên nó.
+    """
+    figures = [e for e in elements.values() if e.type is ElementType.FIGURE]
+    if not figures:
+        return
+
+    for el in elements.values():
+        if el.type not in (ElementType.LIST_ITEM, ElementType.PARAGRAPH):
+            continue
+        text = (el.text or "").strip()
+        if len(text) > SUBFIGURE_CAPTION_MAX_CHARS or not _SUBFIGURE_LABEL_RE.match(text):
+            continue
+        for fig in figures:
+            if fig.page != el.page:
+                continue
+            if fig.bbox.horizontal_overlap(el.bbox) < 0.25:
+                continue
+            if -4.0 <= el.bbox.y0 - fig.bbox.y1 <= SUBFIGURE_CAPTION_GAP_PT:
+                el.type = ElementType.CAPTION
+                break
+
+
 def _anchor_captions(elements: dict) -> None:
     """Gắn caption với hình/bảng gần nhất theo quy ước LaTeX.
 
@@ -1382,10 +1421,17 @@ def _block_to_elements(
 
             line_boxes.append(LineBox(bbox=line.bbox, baseline_y=line.bbox.y1))
 
+        # Mục danh sách nhận đúng loại của nó. Word có style riêng cho danh
+        # sách, và dấu đầu dòng vẫn giữ nguyên trong nội dung — style của Word
+        # chỉ thụt lề chứ không tự sinh dấu, nên bỏ dấu đi là mất luôn.
         element_id = f"p{page}_par_{order}"
         elem = TextElement(
             id=element_id,
-            type=ElementType.PARAGRAPH,
+            type=(
+                ElementType.LIST_ITEM
+                if is_list_item(para[0].text)
+                else ElementType.PARAGRAPH
+            ),
             page=page,
             bbox=BBox.hull([line.bbox for line in para]),
             reading_order=order,
@@ -1724,6 +1770,9 @@ def build_ir(
             el.embedded_text_ids = embedded_text[el.asset_id]
 
     _refine_front_matter(all_elements)
+    # Phải chạy TRƯỚC _anchor_captions: nó chỉ gắn được những gì đã mang nhãn
+    # CAPTION, nên đổi nhãn sau thì nhãn hình con vĩnh viễn mồ côi.
+    _relabel_subfigure_captions(all_elements)
     _anchor_captions(all_elements)
 
     # Gộp mục tham khảo trước khi dựng cây logical: cây cần biết đâu là
