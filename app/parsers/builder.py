@@ -1004,6 +1004,90 @@ def _mostly_inside_any(box: BBox, others: list[BBox]) -> bool:
     return False
 
 
+CAPTION_TABLE_MAX_GAP_PT = 30.0
+"""Khoảng cách tối đa giữa caption và thân bảng nó chú thích."""
+
+CAPTION_TABLE_ROW_GAP_PT = 20.0
+"""Khoảng hở dọc tối đa giữa hai block cùng thuộc một bảng."""
+
+CAPTION_TABLE_MAX_BLOCKS = 6
+"""Trần số block gom vào một bảng không kẻ. Đi xa hơn là đang nuốt văn xuôi."""
+
+
+def _regions_from_captions(
+    blocks: list, captions: list[BBox], *, body_font_size: float, covered: list[BBox]
+) -> list:
+    """Đề xuất vùng bảng cho những caption "Table N" chưa có bảng nào bên cạnh.
+
+    Bảng KHÔNG KẺ không để lại dấu vết nào cho hai nguồn kia: find_tables() dựa
+    vào lưới, nhánh dự phòng dựa vào đường kẻ ngang. Bảng 1 của Prime Agent —
+    10 hàng, 8 cột số liệu — không có lấy một nét vẽ, nên nó vào bản Word thành
+    một loạt đoạn văn rời rạc mỗi ô một dòng.
+
+    Đảo ngược hướng suy luận: đi từ CAPTION ra. Caption "Table N" là lời hứa
+    rằng có một bảng ngay cạnh; nếu chưa tìm được bảng nào ở đó thì gom các
+    block chữ liền kề lại và để bộ dựng lưới phán quyết. Bước kiểm tra lưới
+    (_looks_like_grid) vẫn giữ nguyên, nên đề xuất sai sẽ bị loại ở đó.
+
+    Chỉ nhận block NHỎ HƠN thân bài: nội dung bảng luôn được đặt nhỏ hơn, và
+    chốt này là thứ ngăn không cho gom cả đoạn văn phía trên vào bảng.
+    """
+    from app.parsers.pdf.tables import TableRegion
+
+    text_blocks = [b for b in blocks if b.kind != "figure" and b.text.strip()]
+    out = []
+
+    for cap in captions:
+        if any(_has_adjacent_caption(reg, [cap]) for reg in covered):
+            continue
+
+        picked: list = []
+        frontier = cap
+        while len(picked) < CAPTION_TABLE_MAX_BLOCKS:
+            nxt = _nearest_table_block(
+                text_blocks, frontier, cap,
+                body_font_size=body_font_size,
+                max_gap=CAPTION_TABLE_MAX_GAP_PT if not picked else CAPTION_TABLE_ROW_GAP_PT,
+                exclude=picked,
+            )
+            if nxt is None:
+                break
+            picked.append(nxt)
+            frontier = nxt.bbox
+
+        if len(picked) < 2:
+            continue
+        box = BBox.hull([b.bbox for b in picked])
+        out.append(TableRegion(bbox=box, source="caption"))
+
+    return out
+
+
+def _nearest_table_block(
+    blocks: list, frontier: BBox, caption: BBox, *,
+    body_font_size: float, max_gap: float, exclude: list,
+):
+    """Block chữ ngay TRÊN `frontier`, đủ điều kiện thuộc cùng bảng với caption."""
+    excluded = {id(b) for b in exclude}
+    best, best_gap = None, max_gap
+    for b in blocks:
+        if id(b) in excluded or b.bbox.y1 > frontier.y0 + 1.0:
+            continue
+        # Phải nằm cùng dải ngang với CẢ caption lẫn phần đã gom. Chỉ so với
+        # caption là chưa đủ: caption trải hết bề rộng cột nên mọi khối ở hai
+        # bên đều "trùng" với nó, kể cả khối thuộc cột khác.
+        if b.bbox.horizontal_overlap(caption) < 0.50:
+            continue
+        if b.bbox.horizontal_overlap(frontier) < 0.50:
+            continue
+        if body_font_size > 0 and b.font_size > body_font_size * CAPTION_MAX_FONT_RATIO:
+            continue
+        gap = frontier.y0 - b.bbox.y1
+        if 0 <= gap < best_gap:
+            best, best_gap = b, gap
+    return best
+
+
 def _has_adjacent_caption(box: BBox, captions: list[BBox]) -> bool:
     """Có caption "Table N" ngay trên hoặc ngay dưới vùng này không?
 
@@ -1708,12 +1792,22 @@ def build_ir(
             and (TABLE_CAPTION_RE.match(b.text.strip())
                  or TABLE_CAPTION_BARE_RE.match(b.text.strip()))
         ]
+        regions = [
+            r
+            for r in table_regions.get(raw.page, [])
+            if not _mostly_inside_any(r.bbox, figure_boxes)
+            or _has_adjacent_caption(r.bbox, caption_boxes)
+        ]
+        # Caption "Table N" chưa có bảng nào bên cạnh là dấu hiệu của bảng
+        # KHÔNG KẺ — thứ mà cả hai nguồn kia đều mù.
+        regions += _regions_from_captions(
+            blocks, caption_boxes,
+            body_font_size=body_font_size,
+            covered=[r.bbox for r in regions],
+        )
+
         page_tables: list[Element] = []
-        for t_i, region in enumerate(table_regions.get(raw.page, [])):
-            if _mostly_inside_any(region.bbox, figure_boxes) and not _has_adjacent_caption(
-                region.bbox, caption_boxes
-            ):
-                continue
+        for t_i, region in enumerate(regions):
             tbl = build_table_element(
                 region, raw.blocks, page=raw.page,
                 element_id=f"p{raw.page}_tbl_{t_i}", reading_order=0,

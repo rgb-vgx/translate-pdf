@@ -19,12 +19,13 @@ from app.domain.ir.geometry import BBox  # noqa: E402
 from app.domain.ir.inline import InlineText, plain_text  # noqa: E402
 from app.domain.ir.models import FigureElement, SourceRef, TextElement  # noqa: E402
 from app.domain.ir.enums import ParserTier  # noqa: E402
-from app.layout.reading_order import LineBlock  # noqa: E402
+from app.layout.reading_order import LayoutBlock, LineBlock  # noqa: E402
 from app.parsers.builder import (  # noqa: E402
     HEADING_TITLED_RE,
     looks_like_caption,
     _has_adjacent_caption,
     _mostly_inside_any,
+    _regions_from_captions,
     _relabel_subfigure_captions,
     _infer_heading_level,
     _join_lines,
@@ -341,6 +342,71 @@ def test_caption_on_another_column_does_not_count() -> None:
 
 def test_caption_far_away_does_not_count() -> None:
     assert not _has_adjacent_caption(_b(108, 100, 500, 200), [_b(108, 700, 500, 720)])
+
+
+# --------------------------------------------------------------------------- #
+# Bảng KHÔNG KẺ, tìm ra từ caption
+# --------------------------------------------------------------------------- #
+
+
+def _lb(bid, text, box, size=10.0) -> LayoutBlock:
+    return LayoutBlock(id=bid, bbox=_b(*box), text=text, font_size=size)
+
+
+def test_borderless_table_found_from_its_caption() -> None:
+    """Bảng không kẻ không để lại dấu vết cho find_tables lẫn nhánh đường kẻ.
+
+    Đi ngược từ caption ra: "Table N" là lời hứa có bảng ngay cạnh.
+    """
+    blocks = [
+        _lb("head", "Task  Setting  Prime  Pi-mono", (110, 538, 501, 553)),
+        _lb("body", "OOLONG  long context  .700  .420", (110, 558, 476, 631)),
+    ]
+    caption = _b(107, 645, 504, 667)
+    regions = _regions_from_captions(blocks, [caption], body_font_size=11.0, covered=[])
+    assert len(regions) == 1
+    assert regions[0].bbox.y0 == 538 and regions[0].bbox.y1 == 631
+
+
+def test_caption_that_already_has_a_table_is_skipped() -> None:
+    blocks = [
+        _lb("head", "Task  Setting", (110, 538, 501, 553)),
+        _lb("body", "OOLONG  .700", (110, 558, 476, 631)),
+    ]
+    caption = _b(107, 645, 504, 667)
+    found = _b(110, 530, 500, 635)
+    regions = _regions_from_captions(blocks, [caption], body_font_size=11.0, covered=[found])
+    assert regions == []
+
+
+def test_body_sized_prose_is_not_swallowed_into_the_table() -> None:
+    """Nội dung bảng luôn nhỏ hơn thân bài — chốt duy nhất giữ đoạn văn ở ngoài."""
+    blocks = [
+        _lb("prose", "A paragraph of ordinary body text.", (110, 538, 501, 631), size=11.0),
+    ]
+    regions = _regions_from_captions(
+        blocks, [_b(107, 645, 504, 667)], body_font_size=11.0, covered=[]
+    )
+    assert regions == []
+
+
+def test_single_block_is_not_enough_for_a_table() -> None:
+    blocks = [_lb("only", "Task Setting", (110, 620, 501, 635))]
+    regions = _regions_from_captions(
+        blocks, [_b(107, 645, 504, 667)], body_font_size=11.0, covered=[]
+    )
+    assert regions == []
+
+
+def test_blocks_in_another_column_are_not_pulled_in() -> None:
+    blocks = [
+        _lb("head", "Task  Setting", (110, 538, 290, 553)),
+        _lb("other", "unrelated column", (320, 558, 500, 631)),
+    ]
+    regions = _regions_from_captions(
+        blocks, [_b(107, 645, 504, 667)], body_font_size=11.0, covered=[]
+    )
+    assert regions == []
 
 
 if __name__ == "__main__":
