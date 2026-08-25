@@ -42,3 +42,6 @@ conf/conf.json
 
 # PDF đầu vào để test (bản quyền của tác giả, không commit)
 tests/input/
+
+# Archive nguồn đã được merge vào repo
+translate-pdf1.tar.gz
