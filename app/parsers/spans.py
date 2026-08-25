@@ -33,7 +33,14 @@ SCRIPT_SIZE_RATIO = 0.80
 """Span nhỏ hơn tỉ lệ này so với span liền trước là ứng viên chỉ số trên/dưới."""
 
 SCRIPT_SHIFT_RATIO = 0.15
-"""Độ lệch baseline tối thiểu (theo cỡ chữ) để coi là chỉ số trên/dưới."""
+"""Độ lệch baseline TỐI THIỂU (theo cỡ chữ) để coi là chỉ số trên/dưới."""
+
+SCRIPT_MAX_SHIFT_RATIO = 1.30
+"""Độ lệch TỐI ĐA. Thiếu chặn trên thì span của hàng khác (cách một dòng) cũng
+lọt vào và bị ghép nhầm."""
+
+SCRIPT_MAX_GAP_RATIO = 0.35
+"""Khoảng hở ngang tối đa giữa cơ số và chỉ số."""
 
 _SOFT_HYPHENS = ("-", "‐", "­")
 
@@ -210,51 +217,66 @@ def spans_to_multiline_content(
 
 
 def merge_scripts(spans: list[dict]) -> list[dict]:
-    """Gộp chỉ số trên/dưới vào span cơ sở liền trước.
+    """Gộp chỉ số trên/dưới vào span cơ sở của CHÍNH NÓ.
 
-    Trong bảng LaTeX, "d_model" được vẽ thành hai span: "d" cỡ 10pt và "model"
-    cỡ 7pt hạ thấp baseline. Gom hàng theo baseline sẽ đẩy chúng thành HAI hàng
-    khác nhau:
+    Trong bảng LaTeX, "d_model" và "10^20" được vẽ thành hai span: phần cơ sở cỡ
+    thường và phần chỉ số nhỏ hơn, lệch baseline.
 
-        hàng 1:  N   d      d    h   d    d    P     ϵ
-        hàng 2:      model  ff       k    v    drop  ls
+    Cạm bẫy: không được sắp toàn bộ span theo x rồi ghép với span liền trước.
+    Bảng có nhiều hàng cùng dùng một cột, nên span đứng trước theo trục x rất có
+    thể thuộc HÀNG KHÁC. Trên Bảng 2 của bài NIPS 2017, số mũ "20" của hàng này
+    bị ghép vào cơ số "10" của hàng kia, để lại một mảnh mồ côi tách đôi cột chi
+    phí thành hai.
 
-    Bảng khi đó có gấp đôi số hàng và không hàng nào đủ nghĩa.
-
-    Gộp lại theo cỡ chữ nhỏ hơn + baseline lệch + nằm sát ngay bên phải.
+    Vì vậy tìm cơ số theo CẢ HAI trục: gần nhất về bên trái, và cùng dải dọc.
     """
     if len(spans) < 2:
         return list(spans)
 
-    ordered = sorted(spans, key=lambda s: (s["bbox"][0], s["bbox"][1]))
-    out: list[dict] = []
-    for s in ordered:
-        if not out:
-            out.append(dict(s))
+    items = [dict(s) for s in spans]
+    consumed: set[int] = set()
+
+    order = sorted(range(len(items)), key=lambda i: (items[i]["bbox"][0], items[i]["bbox"][1]))
+    for idx in order:
+        if idx in consumed:
             continue
+        s = items[idx]
+        ss = float(s.get("size", 10) or 10)
+        sx0, sy0, _, sy1 = s["bbox"]
+        s_mid = (sy0 + sy1) / 2.0
 
-        base = out[-1]
-        bs, ss = float(base.get("size", 10) or 10), float(s.get("size", 10) or 10)
-        gap = s["bbox"][0] - base["bbox"][2]
-        shift = abs(s["bbox"][1] - base["bbox"][1])
+        best, best_gap = None, None
+        for j, b in enumerate(items):
+            if j == idx or j in consumed or not b.get("text", "").strip():
+                continue
+            bs = float(b.get("size", 10) or 10)
+            if ss >= bs * SCRIPT_SIZE_RATIO:
+                continue
+            bx0, by0, bx1, by1 = b["bbox"]
+            gap = sx0 - bx1
+            if not (-1.0 <= gap <= SCRIPT_MAX_GAP_RATIO * bs):
+                continue
+            b_mid = (by0 + by1) / 2.0
+            if abs(s_mid - b_mid) > SCRIPT_MAX_SHIFT_RATIO * bs:
+                continue
+            if abs(s_mid - b_mid) < SCRIPT_SHIFT_RATIO * bs:
+                continue  # cùng baseline -> chỉ là span liền kề, không phải chỉ số
+            if best is None or gap < best_gap:
+                best, best_gap = j, gap
 
-        is_script = (
-            ss < bs * SCRIPT_SIZE_RATIO
-            and shift > SCRIPT_SHIFT_RATIO * bs
-            and -1.0 <= gap <= 0.35 * bs
-            and base.get("text", "").strip()
-        )
-        if is_script:
-            base["text"] = base.get("text", "") + s.get("text", "")
-            base["bbox"] = [
-                min(base["bbox"][0], s["bbox"][0]),
-                min(base["bbox"][1], s["bbox"][1]),
-                max(base["bbox"][2], s["bbox"][2]),
-                max(base["bbox"][3], s["bbox"][3]),
-            ]
-        else:
-            out.append(dict(s))
-    return out
+        if best is None:
+            continue
+        b = items[best]
+        b["text"] = b.get("text", "") + s.get("text", "")
+        b["bbox"] = [
+            min(b["bbox"][0], s["bbox"][0]),
+            min(b["bbox"][1], s["bbox"][1]),
+            max(b["bbox"][2], s["bbox"][2]),
+            max(b["bbox"][3], s["bbox"][3]),
+        ]
+        consumed.add(idx)
+
+    return [it for i, it in enumerate(items) if i not in consumed]
 
 
 def cluster_by_baseline(spans: list[dict]) -> list[list[dict]]:

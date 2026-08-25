@@ -91,6 +91,9 @@ trích xuất. Sửa chỗ gộp fragment làm mất luôn tín hiệu đó, nê
 đứng trên chính nội dung."""
 HEADING_ROMAN_RE = re.compile(r"^\s*(?:I{1,3}|IV|V|VI{1,3}|IX|X{1,3})\.\s+")
 
+HEADING_MIN_FONT_RATIO = 0.98
+"""Heading phải có cỡ chữ ít nhất bằng thân bài."""
+
 ABSTRACT_RE = re.compile(r"^\s*(A[bB][sS][tT][rR][aA][cC][tT])\s*")
 KEYWORDS_RE = re.compile(r"^\s*[Kk]eywords?\s*:?\s*")
 REFERENCE_RE = re.compile(r"^\s*(R[eE][fF][eE][rR][eE][nN][cC][eE][sS])\s*$")
@@ -107,6 +110,13 @@ FIGURE_CAPTION_RE = re.compile(rf"^\s*(?:Fig(?:ure)?)\.?{_CAPTION_TAIL}", re.I)
 TABLE_CAPTION_RE = re.compile(rf"^\s*(?:Table|Bảng){_CAPTION_TAIL}", re.I)
 EQUATION_NUMBER_RE = re.compile(r"\(\s*\d+(?:\.\d+)*\s*\)\s*$")
 AUTHOR_AFFIL_RE = re.compile(r"[@]|(?:University|Institute|Laboratory|Inc\.|Corp\.|Ltd\.)")
+
+#: Dấu mở đầu chú thích chân trang: ký hiệu quy ước hoặc số mũ.
+FOOTNOTE_MARKER_RE = re.compile(r"^\s*[∗*†‡§¶‖#]|^\s*\d{1,2}\s+[A-Z]")
+FOOTNOTE_MIN_REL_Y = 0.70
+"""Footnote nằm ở phần dưới trang."""
+FOOTNOTE_MAX_FONT_RATIO = 0.95
+"""Footnote luôn nhỏ hơn cỡ chữ thân bài."""
 
 MATH_FONT_NAMES = frozenset({
     "cmmi", "cmsy", "cmex", "msam", "msbm", "eusm", "eufm",
@@ -288,6 +298,84 @@ def _looks_like_section_title(title: str) -> bool:
     return numeric / len(tokens) <= HEADING_MAX_NUMERIC_TOKEN_RATIO
 
 
+RUNIN_MIN_REST_CHARS = 60
+"""Phần còn lại phải đủ dài mới coi là đoạn văn chạy liền, không phải tiêu đề dài."""
+
+RUNIN_HEAD_MAX_CHARS = 90
+
+
+def _spans_bbox(spans: list[dict]) -> BBox:
+    xs = [s["bbox"] for s in spans]
+    return BBox(
+        x0=min(b[0] for b in xs), y0=min(b[1] for b in xs),
+        x1=max(b[2] for b in xs), y1=max(b[3] for b in xs),
+    )
+
+
+def _split_heading_lines(
+    lines: list[LineBlock], line_spans: dict[str, list[dict]]
+) -> list[list[LineBlock]]:
+    """Chia các dòng của một block heading thành từng tiêu đề riêng.
+
+    Mỗi dòng bắt đầu bằng số mục mở một tiêu đề mới; dòng không có số là phần
+    nối tiếp của tiêu đề phía trên (tiêu đề dài xuống dòng).
+    """
+    groups: list[list[LineBlock]] = []
+    for ln in lines:
+        text = ln.text.strip()
+        starts_new = bool(HEADING_TITLED_RE.match(text) or HEADING_NUMBERED_RE.match(text))
+        if starts_new or not groups:
+            groups.append([ln])
+        else:
+            groups[-1].append(ln)
+    return groups
+
+
+def _split_runin_heading(
+    spans: list[dict], body_font_size: float
+) -> tuple[list[dict] | None, list[dict] | None]:
+    """Tách tiêu đề chạy liền khỏi đoạn văn theo thay đổi KIỂU CHỮ.
+
+    Tiêu đề run-in luôn đậm hoặc lớn hơn; câu tiếp theo thì không. Điểm chuyển
+    kiểu chữ chính là ranh giới. Chỉ tách khi phần đầu trông như tiêu đề mục và
+    phần sau đủ dài để là một đoạn văn thật.
+    """
+    if len(spans) < 2 or body_font_size <= 0:
+        return None, None
+
+    def is_head(sp: dict) -> bool:
+        return bool(sp.get("bold")) or float(sp.get("size", 0) or 0) >= body_font_size * 1.08
+
+    if not is_head(spans[0]):
+        return None, None
+
+    cut = 0
+    for i, sp in enumerate(spans):
+        if is_head(sp) or not sp.get("text", "").strip():
+            cut = i + 1
+        else:
+            break
+    if cut == 0 or cut >= len(spans):
+        return None, None
+
+    head, rest = spans[:cut], spans[cut:]
+    head_text = _spans_text(head).strip()
+    rest_text = _spans_text(rest).strip()
+    if len(head_text) > RUNIN_HEAD_MAX_CHARS or len(rest_text) < RUNIN_MIN_REST_CHARS:
+        return None, None
+
+    # CHỈ tách khi phần đầu có ĐÁNH SỐ MỤC.
+    #
+    # Bản đầu còn chấp nhận "viết hoa chữ đầu, không kết thúc bằng dấu câu" —
+    # điều kiện đó bắt luôn mọi đoạn mở đầu bằng cụm in đậm ("Setup. We train
+    # the model...", "Note that ..."), làm precision tụt từ 1.00 xuống 0.82.
+    # Đánh số là dấu hiệu chắc chắn và vẫn bắt được toàn bộ heading run-in thật.
+    numbered = HEADING_TITLED_RE.match(head_text)
+    if not (numbered and _looks_like_section_title(numbered.group(2))):
+        return None, None
+    return head, rest
+
+
 def _infer_heading_level(text: str, font_size: float, body_font_size: float) -> int:
     """Suy ra heading level từ numbering pattern và font size.
 
@@ -430,6 +518,18 @@ def _classify_block_text_type(
         if rel_y > 0.90:
             return ElementType.FOOTER, None
 
+    # --- Footnote: đáy trang + cỡ chữ nhỏ + mở đầu bằng dấu chú thích ---
+    # Ba điều kiện phải cùng đúng. Chỉ xét dấu mở đầu thì mọi công thức bắt đầu
+    # bằng ký hiệu sẽ thành footnote; chỉ xét vị trí thì dòng cuối đoạn văn bình
+    # thường cũng dính.
+    if (
+        block_bbox.y0 > page_height * FOOTNOTE_MIN_REL_Y
+        and body_font_size > 0
+        and max_fs <= body_font_size * FOOTNOTE_MAX_FONT_RATIO
+        and FOOTNOTE_MARKER_RE.match(text_stripped)
+    ):
+        return ElementType.FOOTNOTE, None
+
     # --- Equation via math fonts ---
     # Only classify as EQUATION if MOST spans use math fonts
     math_span_count = 0
@@ -449,7 +549,12 @@ def _classify_block_text_type(
             return ElementType.TITLE, None
 
     # --- Abstract ---
+    # "Abstract" đứng một mình là TIÊU ĐỀ mục (cùng cỡ chữ với heading khác),
+    # không phải nội dung tóm tắt. Gán nhầm thì cây logical mất mốc, và DOCX
+    # xuất ra một đoạn văn vô nghĩa chỉ chứa đúng một từ.
     if ABSTRACT_RE.match(text_stripped):
+        if len(text_stripped) <= 24:
+            return ElementType.HEADING, 1
         return ElementType.ABSTRACT, None
 
     # --- Keywords ---
@@ -476,7 +581,11 @@ def _classify_block_text_type(
     first_line_stripped = first_line_text.strip()
     is_short = len(text_stripped) < 120
     numbered_titled = HEADING_TITLED_RE.match(text_stripped)
-    if (
+    # Heading không bao giờ NHỎ HƠN thân bài. Thiếu chốt này thì nhãn trục của
+    # biểu đồ ("100", "75", "50" cỡ 5.8pt) khớp mẫu "số đứng một mình" và thành
+    # heading — trên hai tài liệu thử, chúng chiếm hơn nửa số heading tìm được.
+    big_enough = body_font_size <= 0 or max_fs >= body_font_size * HEADING_MIN_FONT_RATIO
+    if big_enough and (
         HEADING_NUMBERED_RE.match(first_line_stripped)
         or HEADING_ROMAN_RE.match(first_line_stripped)
         # "1 Introduction" / "3.2 Attention": chỉ tính là heading khi ngắn và
@@ -631,6 +740,48 @@ _REF_HEADING = re.compile(
 
 #: Tiêu đề đánh dấu KẾT THÚC mục tham khảo.
 _AFTER_REF_HEADING = re.compile(r"^\s*(appendix|phụ\s+lục|supplementary)\b", re.I)
+
+
+FRONT_MATTER_MAX_CHARS = 120
+"""Dòng trong khối tác giả luôn ngắn: tên, nơi công tác, email."""
+
+
+def _refine_front_matter(elements: dict) -> None:
+    """Sửa phân loại phần đầu tài liệu: tác giả và nội dung tóm tắt.
+
+    Hai chỗ heuristic theo từng-block không quyết định được, vì chúng cần biết
+    block nằm ở ĐÂU trong tài liệu:
+
+      - Dòng tác giả không có email hay tên trường ("Ashish Vaswani∗") trông y
+        hệt một đoạn văn ngắn. Chỉ khi biết nó nằm giữa TITLE và tiêu đề
+        "Abstract" mới kết luận được.
+      - Nội dung tóm tắt là đoạn văn NGAY SAU tiêu đề "Abstract".
+
+    Chạy sau khi toàn bộ element đã dựng xong, nên có đủ ngữ cảnh.
+    """
+    ordered = sorted(elements.values(), key=lambda e: e.reading_order)
+
+    title_idx = next((i for i, e in enumerate(ordered) if e.type is ElementType.TITLE), None)
+    abstract_idx = next(
+        (i for i, e in enumerate(ordered)
+         if e.type is ElementType.HEADING and ABSTRACT_RE.match((e.text or "").strip())),
+        None,
+    )
+
+    # Tác giả: mọi block ngắn giữa title và mục tóm tắt
+    if title_idx is not None and abstract_idx is not None and abstract_idx > title_idx:
+        for e in ordered[title_idx + 1 : abstract_idx]:
+            if e.type is ElementType.PARAGRAPH and len(e.text or "") <= FRONT_MATTER_MAX_CHARS:
+                e.type = ElementType.AUTHOR
+
+    # Nội dung tóm tắt: đoạn ngay sau tiêu đề "Abstract"
+    if abstract_idx is not None:
+        for e in ordered[abstract_idx + 1 :]:
+            if e.type is ElementType.PARAGRAPH:
+                e.type = ElementType.ABSTRACT
+                break
+            if e.type is ElementType.HEADING:
+                break
 
 
 CAPTION_MAX_GAP_PT = 90.0
@@ -1001,6 +1152,53 @@ def _block_to_elements(
     if not lines:
         return [], order
 
+    # Heading CHẠY LIỀN đoạn văn: LaTeX đặt \subsection kiểu run-in làm tiêu đề
+    # và câu đầu tiên nằm chung một block:
+    #
+    #     "2.1  Architecture overview  Prime Agent separates planning from ..."
+    #
+    # Cả khối khi đó quá dài để nhận là heading, nên tiêu đề mất hẳn. Trên hai
+    # tài liệu thử, đây là nguyên nhân của phần lớn heading bị bỏ sót.
+    head_spans, rest_spans = _split_runin_heading(
+        [sp for ln in block.get("lines", []) for sp in ln.get("spans", [])],
+        body_font_size,
+    )
+    if head_spans and rest_spans:
+        head_text = _spans_text(head_spans)
+        hb = _spans_bbox(head_spans)
+        elements.append(
+            TextElement(
+                id=f"p{page}_elem_{order}",
+                type=ElementType.HEADING,
+                page=page,
+                bbox=hb,
+                reading_order=order,
+                content=spans_to_multiline_content(head_spans, vocabulary=vocabulary),
+                level=_infer_heading_level(head_text, max(s.get("size", 10.0) for s in head_spans),
+                                           body_font_size),
+                style=TextStyle(size=head_spans[0].get("size", 10.0), bold=True),
+                confidence=0.95,
+                source_ref=SourceRef(tier=ParserTier.NATIVE, parser="pymupdf", version="1.28"),
+            )
+        )
+        order += 1
+        rb = _spans_bbox(rest_spans)
+        elements.append(
+            TextElement(
+                id=f"p{page}_par_{order}",
+                type=ElementType.PARAGRAPH,
+                page=page,
+                bbox=rb,
+                reading_order=order,
+                content=spans_to_multiline_content(rest_spans, vocabulary=vocabulary),
+                style=TextStyle(size=rest_spans[0].get("size", 10.0)),
+                confidence=0.95,
+                source_ref=SourceRef(tier=ParserTier.NATIVE, parser="pymupdf", version="1.28"),
+            )
+        )
+        order += 1
+        return elements, order
+
     # Extract font info for classification
     all_spans: list[dict] = []
     for line in block.get("lines", []):
@@ -1035,10 +1233,14 @@ def _block_to_elements(
     )
 
     # For code blocks and equations, keep whole block as one element
+    # Những loại này giữ nguyên MỘT khối, không tách thành nhiều đoạn.
+    # Thiếu tên nào ở đây thì loại đó rơi xuống nhánh tách đoạn phía dưới, nơi
+    # type bị ghi đè cứng thành PARAGRAPH — phân loại ở trên thành vô nghĩa.
     if block_type in (ElementType.CODE_BLOCK, ElementType.REFERENCE_ENTRY,
                       ElementType.TITLE, ElementType.AUTHOR, ElementType.ABSTRACT,
                       ElementType.KEYWORDS, ElementType.HEADER, ElementType.FOOTER,
-                      ElementType.PAGE_NUMBER, ElementType.CAPTION):
+                      ElementType.PAGE_NUMBER, ElementType.CAPTION,
+                      ElementType.FOOTNOTE, ElementType.QUOTE):
         content = spans_to_multiline_content(all_spans, vocabulary=vocabulary)
         element_id = f"p{page}_elem_{order}"
         elem = TextElement(
@@ -1087,8 +1289,38 @@ def _block_to_elements(
         order += 1
         return elements, order
 
-    # For headings: keep as single element
+    # Heading: một block CÓ THỂ chứa nhiều tiêu đề liên tiếp.
+    #
+    # Tiêu đề phụ lục và mục con đầu tiên của nó thường nằm chung một block:
+    #     "A Bayesian Modeling and Inference Details" + "A.1 Prior Specification"
+    # Giữ nguyên khối thì cả hai dính làm một và mất một mục trong cây tài liệu.
     if block_type is ElementType.HEADING:
+        groups = _split_heading_lines(lines, line_spans)
+        if len(groups) > 1:
+            for grp in groups:
+                grp_spans = [sp for ln in grp for sp in line_spans.get(ln.id, [])]
+                if not grp_spans:
+                    continue
+                gt = _spans_text(grp_spans).strip()
+                elements.append(
+                    TextElement(
+                        id=f"p{page}_elem_{order}",
+                        type=ElementType.HEADING,
+                        page=page,
+                        bbox=BBox.hull([ln.bbox for ln in grp]),
+                        reading_order=order,
+                        content=spans_to_multiline_content(grp_spans, vocabulary=vocabulary),
+                        level=_infer_heading_level(
+                            gt, max(s.get("size", 10.0) for s in grp_spans), body_font_size
+                        ),
+                        style=TextStyle(size=grp_spans[0].get("size", 10.0), bold=any(bold_flags)),
+                        confidence=0.96,
+                        source_ref=SourceRef(tier=ParserTier.NATIVE, parser="pymupdf", version="1.28"),
+                    )
+                )
+                order += 1
+            return elements, order
+
         content = spans_to_multiline_content(all_spans, vocabulary=vocabulary)
         element_id = f"p{page}_elem_{order}"
         elem = TextElement(
@@ -1472,6 +1704,7 @@ def build_ir(
             scanned_page_ratio=0.0,
         )
 
+    _refine_front_matter(all_elements)
     _anchor_captions(all_elements)
 
     # Gộp mục tham khảo trước khi dựng cây logical: cây cần biết đâu là

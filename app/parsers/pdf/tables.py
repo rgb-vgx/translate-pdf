@@ -55,6 +55,30 @@ COLSPAN_WIDTH_FACTOR = 2.2
 """Ô rộng hơn ngưỡng này (theo bề rộng ô trung vị) là ô gộp cột — không dùng nó
 để định ranh giới cột, nếu không nó dính hết các cột nó phủ làm một."""
 
+STRADDLE_BOUNDARY_RATIO = 0.35
+"""Ranh giới cột là nơi số ô cắt ngang tụt xuống dưới tỉ lệ này so với mức nền.
+
+Dùng ngưỡng TƯƠNG ĐỐI chứ không phải số tuyệt đối. Số tuyệt đối không tồn tại
+giá trị nào đúng cho mọi bảng — đo trên ba bảng của bài NIPS 2017:
+
+    dung sai tuyệt đối 1 ô  ->  T1 ✓  T2 ✗(4/5)  T3 ✓
+    dung sai tuyệt đối 2 ô  ->  T1 ✓  T2 ✓       T3 ✗(12/13)
+
+Còn tín hiệu thật thì rõ ràng: tại ranh giới thật, số ô cắt ngang tụt từ 7-9
+xuống 2. Đó là mức SỤT chứ không phải một con số. Ngưỡng tương đối 0.30-0.40
+cho đúng cả ba bảng."""
+
+STRADDLE_BASELINE_QUANTILE = 0.75
+"""Mức nền lấy ở phân vị 75 của số ô cắt ngang, không lấy max — max bị một cột
+dày bất thường kéo lệch."""
+
+COLLISION_MAX_PASSES = 4
+"""Số lượt tối đa của bước tách cột theo va chạm. Mỗi lượt chỉ tách được một
+ranh giới cho mỗi cột, nên cột bị gộp ba lần cần ba lượt."""
+
+MIN_DATA_ROWS_FOR_COLUMNS = 3
+"""Ít hơn ngần này hàng dữ liệu thì không đủ tin cậy, quay lại dùng mọi hàng."""
+
 COLUMN_MERGE_SLACK_PT = 1.5
 """Hai khoảng cách nhau dưới ngưỡng này vẫn coi là cùng cột (dung sai làm tròn)."""
 
@@ -303,60 +327,151 @@ def _group_bbox(group: list[dict]) -> tuple[float, float, float, float]:
 def _column_boundaries(
     cell_rows: list[list[list[dict]]], region: BBox, vrules: list[float]
 ) -> list[float]:
-    """Ranh giới cột, suy bằng cách GỘP KHOẢNG X CHỒNG NHAU của các ô.
+    """Ranh giới cột, suy bằng ĐẾM SỐ Ô CẮT NGANG từng vị trí x.
 
-    Thứ tự ưu tiên: đường kẻ dọc -> gộp khoảng -> projection.
+    Thứ tự ưu tiên: đường kẻ dọc -> đếm ô cắt ngang -> projection.
 
-    Vì sao gộp khoảng chứ không cụm theo tâm: ô căn trái (nhãn hàng) và ô căn
-    phải (số liệu) có tâm trôi theo độ dài nội dung, nên cụm theo tâm tách nhầm
-    một cột thành nhiều. Khoảng x thì không trôi — ô cùng cột luôn chồng nhau:
+    Vì sao không gộp khoảng x chồng nhau: một ô tiêu đề GỘP CỘT nhưng NGẮN sẽ
+    bắc cầu hai cột. Trên Bảng 2 của bài NIPS 2017, ô 'BLEU' (311-337, rộng 26pt)
+    nằm vắt giữa hai cột số liệu (292-315 và 331-359) và dính chúng làm một —
+    5 cột thành 3. Lọc theo bề rộng không cứu được: 26pt là hẹp hơn trung vị.
 
-        'N'    146-154        'd'    167-172        'dff'  207-217
-        '6'    148-153        '512'  171-186        '2048' 202-222
-
-    Ô RỘNG BẤT THƯỜNG bị loại khỏi việc định cột: đó là ô gộp nhiều cột
-    (colspan), để nguyên sẽ dính hết các cột nó phủ thành một.
+    Đếm ô cắt ngang thì đúng bản chất: ranh giới cột là nơi HẦU NHƯ KHÔNG ô nào
+    đi qua. Ô gộp cột chỉ là một vài ngoại lệ giữa hàng chục hàng.
     """
-    # Đường kẻ dọc chỉ được tin khi nó GIẢI THÍCH ĐƯỢC nội dung: không thể có
-    # 13 ô trên một hàng nếu bảng chỉ có 3 cột. Trên Bảng 3 của bài NIPS 2017,
-    # hai đường kẻ tìm được là VIỀN NGOÀI của khối giữa chứ không phải vách ngăn
-    # cột — tin chúng thì 13 cột số liệu dồn hết vào một ô.
     inner = sorted(x for x in vrules if region.x0 + 2 < x < region.x1 - 2)
     densest = max((len(r) for r in cell_rows), default=0)
     if len(inner) >= MIN_COLS - 1 and len(inner) + 1 >= densest:
         return [region.x0, *inner, region.x1]
 
-    intervals: list[tuple[float, float]] = []
-    for row in cell_rows:
-        for g in row:
-            b = _group_bbox(g)
-            if b[2] > b[0]:
-                intervals.append((b[0], b[2]))
+    intervals = [
+        _group_bbox(g)[0:3:2] for row in cell_rows for g in row
+    ]
+    intervals = [(a, b) for a, b in intervals if b > a]
     if len(intervals) < MIN_COLS:
         return [region.x0, region.x1]
 
-    widths = sorted(b - a for a, b in intervals)
-    median_w = widths[len(widths) // 2] or 1.0
-    narrow = [iv for iv in intervals if (iv[1] - iv[0]) <= COLSPAN_WIDTH_FACTOR * median_w]
-    if len(narrow) < MIN_COLS:
-        narrow = intervals
+    # Quét trong PHẠM VI NỘI DUNG, không phải phạm vi vùng bảng.
+    #
+    # bbox của vùng thường rộng hơn nội dung (viền, lề trong). Khoảng trống ở
+    # rìa đó không có ô nào đi qua, nên bị tính là ranh giới cột và sinh ra một
+    # cột rỗng ở đầu/cuối bảng.
+    content_x0 = min(a for a, _ in intervals)
+    content_x1 = max(b for _, b in intervals)
+    lo, hi = int(content_x0), int(content_x1) + 1
+    width = hi - lo
+    if width < 4:
+        return [region.x0, region.x1]
 
-    narrow.sort()
-    merged: list[list[float]] = [list(narrow[0])]
-    for a, b in narrow[1:]:
-        if a <= merged[-1][1] + COLUMN_MERGE_SLACK_PT:
-            merged[-1][1] = max(merged[-1][1], b)
+    # straddle[x] = số ô đi xuyên qua vị trí x
+    straddle = [0] * (width + 1)
+    for a, b in intervals:
+        i0 = max(0, int(a) - lo + 1)
+        i1 = min(width, int(b) - lo)
+        for x in range(i0, i1):
+            straddle[x] += 1
+
+    # Mức nền = phân vị 75 của số ô cắt ngang tại các vị trí có ô đi qua.
+    # Ranh giới thật là nơi con số này TỤT MẠNH so với nền.
+    nonzero = sorted(v for v in straddle if v > 0)
+    if not nonzero:
+        return [region.x0, region.x1]
+    baseline = nonzero[min(len(nonzero) - 1, int(STRADDLE_BASELINE_QUANTILE * len(nonzero)))]
+    tolerance = max(0, int(STRADDLE_BOUNDARY_RATIO * baseline))
+    min_gap = max(MIN_COLUMN_GAP_PT, MIN_COLUMN_GAP_RATIO * region.width)
+
+    bounds: list[float] = [region.x0]
+    run_start: int | None = None
+    for x in range(1, width):          # bỏ hai đầu: đó là rìa, không phải ranh giới
+        if straddle[x] <= tolerance:
+            if run_start is None:
+                run_start = x
         else:
-            merged.append([a, b])
+            if run_start is not None and x - run_start >= min_gap:
+                bounds.append(lo + _boundary_in_run(straddle, run_start, x))
+            run_start = None
+    bounds.append(region.x1)
 
-    if len(merged) < MIN_COLS:
+    if len(bounds) - 1 < MIN_COLS:
         return _projection_boundaries(cell_rows, region)
 
-    bounds = [region.x0]
-    for cur, nxt in zip(merged, merged[1:]):
-        bounds.append((cur[1] + nxt[0]) / 2.0)
-    bounds.append(region.x1)
+    # Lặp: thêm một ranh giới có thể làm lộ ra va chạm mới ở cột kế bên.
+    for _ in range(COLLISION_MAX_PASSES):
+        split = _split_columns_with_collisions(bounds, cell_rows)
+        if len(split) == len(bounds):
+            break
+        bounds = split
     return bounds
+
+
+def _boundary_in_run(straddle: list[int], start: int, end: int) -> float:
+    """Vị trí đặt ranh giới bên trong một dải có ít ô cắt ngang.
+
+    KHÔNG lấy điểm giữa dải: dải "ít ô cắt ngang" có thể vẫn chứa một vài ô, và
+    điểm giữa rơi đúng vào giữa một ô thì ô đó bị cắt làm đôi (colspan giả).
+
+    Trên Bảng 3 của bài NIPS 2017, cột train-steps rất thưa nên cả dải 357..405
+    có ít ô đi qua; điểm giữa 381 nằm GIỮA ô "100K" (369-391), khiến ô này lấn
+    sang cột PPL và nuốt luôn giá trị 4.92.
+
+    Nên chọn chỗ THẬT SỰ trống (không ô nào đi qua) gần điểm giữa nhất. Ranh giới
+    còn thiếu sẽ được _split_columns_with_collisions() bù lại.
+    """
+    mid = (start + end) / 2.0
+    zeros: list[tuple[int, int]] = []
+    z0: int | None = None
+    for x in range(start, end):
+        if straddle[x] == 0:
+            if z0 is None:
+                z0 = x
+        elif z0 is not None:
+            zeros.append((z0, x))
+            z0 = None
+    if z0 is not None:
+        zeros.append((z0, end))
+
+    if not zeros:
+        return mid
+    best = min(zeros, key=lambda z: abs((z[0] + z[1]) / 2.0 - mid))
+    return (best[0] + best[1]) / 2.0
+
+
+def _split_columns_with_collisions(
+    bounds: list[float], cell_rows: list[list[list[dict]]]
+) -> list[float]:
+    """Chèn thêm ranh giới ở nơi hai ô CÙNG HÀNG rơi vào CÙNG một cột.
+
+    Đó là bằng chứng trực tiếp của một ranh giới bị bỏ sót: trong một hàng,
+    hai ô tách biệt không thể thuộc cùng một cột.
+
+    Cần bước này vì bảng THƯA đánh lừa phép đếm ô cắt ngang: khi chỉ một hai
+    hàng có dữ liệu ở vùng đó, số ô cắt ngang gần như bằng 0 trên cả một dải
+    rộng, và cả dải bị gộp thành MỘT ranh giới thay vì hai. Trên Bảng 3 của bài
+    NIPS 2017, cột ϵls và cột train-steps vì thế dính vào nhau ("0.1" + "100K"
+    thành một ô "0.1100K").
+    """
+    extra: list[float] = []
+    for row in cell_rows:
+        seen: dict[int, tuple[float, float]] = {}
+        for g in row:
+            b = _group_bbox(g)
+            col, _ = _assign_column({"bbox": list(b)}, bounds)
+            prev = seen.get(col)
+            if prev is not None:
+                lo_end, hi_start = (prev[1], b[0]) if prev[0] <= b[0] else (b[1], prev[0])
+                if hi_start - lo_end >= MIN_COLUMN_GAP_PT:
+                    extra.append((lo_end + hi_start) / 2.0)
+            seen[col] = (b[0], b[2])
+
+    if not extra:
+        return bounds
+
+    merged = sorted(set(bounds) | set(extra))
+    out = [merged[0]]
+    for x in merged[1:]:
+        if x - out[-1] >= MIN_COLUMN_GAP_PT:
+            out.append(x)
+    return out
 
 
 def _projection_boundaries(cell_rows: list[list[list[dict]]], region: BBox) -> list[float]:
@@ -382,6 +497,7 @@ def _projection_boundaries(cell_rows: list[list[list[dict]]], region: BBox) -> l
                 run_start = x
         else:
             if run_start is not None and x - run_start >= min_gap:
+                # covered[] là nhị phân nên cả dải đã chắc chắn trống: lấy điểm giữa.
                 bounds.append(lo + (run_start + x) / 2.0)
             run_start = None
     bounds.append(region.x1)
@@ -436,7 +552,16 @@ def build_table_element(
 
     # Gom span thành ô TRƯỚC khi suy cột — xem CELL_GAP_RATIO.
     cell_rows = [_group_row_cells(r) for r in rows]
-    bounds = _column_boundaries(cell_rows, region.bbox, region.vrules)
+
+    # Định cột từ HÀNG DỮ LIỆU, không tính header.
+    #
+    # Header là chỗ duy nhất có ô gộp cột, và một ô gộp NGẮN không lọc được bằng
+    # bề rộng: trên Bảng 2 của bài NIPS 2017, ô 'BLEU' rộng 26pt (hẹp hơn trung
+    # vị) nhưng nằm vắt giữa hai cột số liệu và dính chúng làm một.
+    header_rows = _detect_header_rows(cell_rows)
+    data_rows = cell_rows[header_rows:]
+    ref_rows = data_rows if len(data_rows) >= MIN_DATA_ROWS_FOR_COLUMNS else cell_rows
+    bounds = _column_boundaries(ref_rows, region.bbox, region.vrules)
     n_cols = len(bounds) - 1
     if n_cols < MIN_COLS:
         return None
@@ -485,7 +610,6 @@ def build_table_element(
     if not cells:
         return None
 
-    header_rows = _detect_header_rows(cell_rows)
     for c in cells:
         if c.row < header_rows:
             c.is_header = True
@@ -532,21 +656,49 @@ def build_table_element(
 def _detect_header_rows(cell_rows: list[list[list[dict]]]) -> int:
     """Số dòng baseline thuộc phần tiêu đề.
 
-    Tiêu đề bảng khoa học thường trải nhiều baseline vì chỉ số dưới nằm riêng:
+    Hai dấu hiệu, dùng nối tiếp nhau:
 
-        train      PPL    BLEU   params
-        N  d  dff  h  d  dv  P   ϵls
-           model     k     drop  steps  (dev) (dev) x10^6
+    1. Dòng dữ liệu ĐẦU TIÊN là dòng đầu tiên có ô là số thuần. Tiêu đề bảng
+       khoa học thường trải nhiều baseline vì chỉ số dưới nằm riêng:
 
-    Dấu hiệu: dòng tiêu đề KHÔNG chứa ô nào là số thuần. Dòng dữ liệu đầu tiên
-    thì có.
+           train      PPL    BLEU   params
+           N  d  dff  h  d  dv  P   ϵls
+              model     k     drop  steps  (dev) (dev) x10^6
+
+    2. Bảng không có ô số nào (bảng độ phức tạp: O(1), O(n log n)) thì dấu hiệu
+       trên vô dụng. Khi đó dùng dạng DÒNG NỐI TIẾP của tiêu đề: dòng có ít ô
+       hơn hẳn và mọi ô của nó nằm lọt bên dưới một ô của dòng trên
+       ("Sequential" / "Operations").
     """
+    if not cell_rows:
+        return 0
+
     for i, row in enumerate(cell_rows[:4]):
         for g in row:
             txt = "".join(x.get("text", "") for x in g).strip()
             if txt and _is_numeric(txt):
-                return i
-    return min(1, len(cell_rows))
+                return max(1, i)
+
+    header = 1
+    widest = max((len(r) for r in cell_rows), default=1)
+    while header < min(3, len(cell_rows)):
+        nxt = cell_rows[header]
+        if not nxt or len(nxt) >= max(2, widest // 2):
+            break
+        if not all(_covered_by_row(g, cell_rows[header - 1]) for g in nxt):
+            break
+        header += 1
+    return header
+
+
+def _covered_by_row(group: list[dict], row_above: list[list[dict]]) -> bool:
+    """Ô này có nằm lọt bên dưới một ô của dòng trên không?"""
+    a0, _, a1, _ = _group_bbox(group)
+    for other in row_above:
+        b0, _, b1, _ = _group_bbox(other)
+        if a0 >= b0 - 2.0 and a1 <= b1 + 2.0:
+            return True
+    return False
 
 
 def _is_numeric(text: str) -> bool:
@@ -592,6 +744,13 @@ def _merge_header_cells(cells: list[TableCell], header_rows: int) -> list[TableC
         head.bbox = BBox.hull([c.bbox for c in group])
         head.colspan = max(c.colspan for c in group)
         merged.append(head)
+
+    # Sau khi gộp, colspan lấy từ nhiều dòng header khác nhau có thể chồng nhau:
+    # ô cột 3 mang colspan 2 (phủ 3-4) trong khi cột 4 cũng có ô riêng.
+    # TableElement sẽ raise nếu để lọt, nên kẹp lại theo cột kế tiếp.
+    merged.sort(key=lambda c: c.col)
+    for cur, nxt in zip(merged, merged[1:]):
+        cur.colspan = max(1, min(cur.colspan, nxt.col - cur.col))
 
     shift = header_rows - 1
     for c in rest:

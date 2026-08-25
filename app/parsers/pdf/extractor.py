@@ -25,6 +25,20 @@ from app.domain.document.text_quality import garbled_ratio, lexical_sanity
 from app.domain.ports import ImageRef, NativeExtractor, PageSource, RawExtraction
 
 
+#: Bit cờ của span trong PyMuPDF. Phải dùng đúng MẶT NẠ, không dùng True/1.
+#:
+#: Bản trước viết `flags & self._flag_bold` với _flag_bold là bool True == 1,
+#: nên cả ba thuộc tính bold/italic/mono đều đọc BIT 0 — vốn là cờ chỉ số trên.
+#: Kết quả: bold luôn sai, và mọi heading nhận diện bằng "ngắn + đậm + chữ to"
+#: đều trượt. Trên hai tài liệu thử, các mục không đánh số như "Acknowledgments"
+#: và "CCS Concepts" vì thế thành đoạn văn thường.
+SPAN_FLAG_SUPERSCRIPT = 1 << 0
+SPAN_FLAG_ITALIC = 1 << 1
+SPAN_FLAG_SERIF = 1 << 2
+SPAN_FLAG_MONO = 1 << 3
+SPAN_FLAG_BOLD = 1 << 4
+
+
 @dataclass
 class PyMuPDFPageSource:
     """Wrapper quanh pymupdf.Document implement PageSource protocol.
@@ -75,9 +89,7 @@ class PyMuPDFExtractor:
 
     def __init__(
         self,
-        flag_bold: bool = True,
-        flag_italic: bool = True,
-        flag_mono: bool = True,
+        detect_style: bool = True,
         asset_dir: str | Path | None = None,
     ):
         """asset_dir: nơi ghi bytes ảnh. None = không ghi, Asset chỉ mang metadata.
@@ -85,9 +97,7 @@ class PyMuPDFExtractor:
         Có ghi thật thì DOCX/PDF mới nhúng lại được hình; không có thì hình chỉ
         còn là chỗ trống có tên.
         """
-        self._flag_bold = flag_bold
-        self._flag_italic = flag_italic
-        self._flag_mono = flag_mono
+        self._detect_style = detect_style
         self._asset_dir = Path(asset_dir) if asset_dir else None
         if self._asset_dir:
             self._asset_dir.mkdir(parents=True, exist_ok=True)
@@ -152,9 +162,10 @@ class PyMuPDFExtractor:
                             "size": round(span_size, 2),
                             "flags": flags,
                             "color": color,
-                            "bold": bool(flags & self._flag_bold) if self._flag_bold else False,
-                            "italic": bool(flags & self._flag_italic) if self._flag_italic else False,
-                            "mono": bool(flags & self._flag_mono) if self._flag_mono else False,
+                            "bold": bool(flags & SPAN_FLAG_BOLD) if self._detect_style else False,
+                            "italic": bool(flags & SPAN_FLAG_ITALIC) if self._detect_style else False,
+                            "mono": bool(flags & SPAN_FLAG_MONO) if self._detect_style else False,
+                            "superscript": bool(flags & SPAN_FLAG_SUPERSCRIPT),
                             "ascender": span.get("ascender", 0.85),
                             "descender": span.get("descender", -0.15),
                         }

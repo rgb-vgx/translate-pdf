@@ -45,3 +45,6 @@ tests/input/
 
 # Archive nguồn đã được merge vào repo
 translate-pdf1.tar.gz
+
+# DOCX tham chiếu để chấm điểm (bản quyền tác giả, không commit)
+tests/input/*.docx

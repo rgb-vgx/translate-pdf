@@ -36,6 +36,21 @@ _SKIP_TYPES = frozenset(
 _HEADING_STYLE = {1: "Heading 1", 2: "Heading 2", 3: "Heading 3",
                   4: "Heading 4", 5: "Heading 5", 6: "Heading 6"}
 
+#: Style đặt tên cho từng loại. Dùng style thay vì định dạng cứng để người đọc
+#: sửa được toàn bộ tài liệu từ một chỗ — đó là điểm mạnh của DOCX so với PDF.
+_TYPE_STYLE: dict[ElementType, str] = {
+    ElementType.TITLE: "Title",
+    ElementType.CAPTION: "Caption",
+    ElementType.QUOTE: "Quote",
+    ElementType.LIST_ITEM: "List Paragraph",
+    ElementType.ABSTRACT: "Intense Quote",
+    ElementType.PARAGRAPH: "Body Text",
+    ElementType.REFERENCE_ENTRY: "Body Text",
+    ElementType.FOOTNOTE: "Footnote Text",
+}
+
+FOOTNOTES_HEADING = "Footnotes"
+
 
 class DocxExporter:
     """Sinh DOCX từ DocumentIR (đã dịch hoặc chưa)."""
@@ -57,8 +72,22 @@ class DocxExporter:
         doc = docx.Document()
         self._set_core_properties(doc, ir)
 
+        # Footnote gom lại, phát ở cuối tài liệu.
+        #
+        # Trong PDF chúng gắn với ĐÁY MỘT TRANG cụ thể. DOCX là định dạng dòng
+        # chảy: ranh giới trang sẽ khác hẳn sau khi reflow, nên giữ nguyên vị trí
+        # cũ có nghĩa là chèn chú thích vào giữa thân bài. Dồn xuống cuối là cách
+        # xử lý đúng của tài liệu reflow (endnote).
+        #
+        # (Footnote THẬT của Word cần thêm part footnotes.xml — python-docx không
+        # có API cho việc đó. Ghi chú lại như một hướng nâng cấp.)
+        footnotes: list[TextElement] = []
+
         for el in ir.in_reading_order():
             if el.type in _SKIP_TYPES:
+                continue
+            if el.type is ElementType.FOOTNOTE and isinstance(el, TextElement):
+                footnotes.append(el)
                 continue
             if isinstance(el, TableElement):
                 self._add_table(doc, el)
@@ -68,6 +97,9 @@ class DocxExporter:
                 self._add_figure(doc, ir, el)
             elif isinstance(el, TextElement):
                 self._add_text(doc, el, WD_ALIGN_PARAGRAPH)
+
+        if footnotes:
+            self._add_footnotes(doc, footnotes)
 
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -86,18 +118,24 @@ class DocxExporter:
             + (f", dịch sang {ir.target_lang}" if ir.target_lang else "")
         )
 
+    def _add_footnotes(self, doc, footnotes: list) -> None:
+        doc.add_page_break()
+        try:
+            doc.add_paragraph(FOOTNOTES_HEADING, style="Heading 1")
+        except KeyError:
+            doc.add_paragraph(FOOTNOTES_HEADING)
+        for fn in footnotes:
+            try:
+                para = doc.add_paragraph(style="Footnote Text")
+            except KeyError:
+                para = doc.add_paragraph()
+            self._write_runs(para, fn.content)
+
     def _add_text(self, doc, el: TextElement, align_enum) -> None:
-        style = None
-        if el.type is ElementType.TITLE:
-            style = "Title"
-        elif el.type is ElementType.HEADING:
+        if el.type is ElementType.HEADING:
             style = _HEADING_STYLE.get(el.level or 1, "Heading 1")
-        elif el.type is ElementType.CAPTION:
-            style = "Caption"
-        elif el.type is ElementType.QUOTE:
-            style = "Quote"
-        elif el.type is ElementType.LIST_ITEM:
-            style = "List Paragraph"
+        else:
+            style = _TYPE_STYLE.get(el.type)
 
         try:
             para = doc.add_paragraph(style=style) if style else doc.add_paragraph()
