@@ -120,7 +120,17 @@ def _default_style(span: dict) -> TextStyle:
     )
 
 
-_TOKEN_RE = re.compile(r"[A-Za-z]{3,}")
+_TOKEN_RE = re.compile(r"[A-Za-z]{2,}")
+"""Từ hai chữ cái trở lên. Ngưỡng phải là 2 chứ không phải 3: "in-context",
+"de-noising", "co-training" là từ ghép thật với vế trái hai chữ cái, và ngưỡng 3
+làm chúng vô hình với từ vựng tài liệu."""
+
+SHORT_HEAD_MAX_CHARS = 3
+"""Vế trái dài hơn ngưỡng này thì tin vào từ vựng; ngắn hơn thì phải xét cả vế
+phải. Xem _keeps_hyphen()."""
+
+_TRAILING_WORD_RE = re.compile(r"([A-Za-z]+)$")
+_LEADING_WORD_RE = re.compile(r"^([A-Za-z]+)")
 
 NBSP = " "
 
@@ -128,24 +138,66 @@ NBSP = " "
 def document_vocabulary(lines) -> set[str]:
     """Tập từ ĐỨNG RIÊNG trong tài liệu. Xem join_lines() để biết dùng làm gì.
 
-    Nhận TỪNG DÒNG chứ không nhận cả trang, và BỎ token cuối của dòng kết thúc
-    bằng gạch nối — vì token đó chính là nửa từ bị ngắt.
+    Nhận TỪNG DÒNG THEO THỨ TỰ chứ không nhận cả trang, và bỏ token ở CẢ HAI
+    đầu của một chỗ ngắt từ:
 
-    Không bỏ thì từ vựng tự nhiễm: dòng "...sequence transduc-" nạp "transduc"
-    vào vocabulary, rồi join_lines thấy "transduc" có trong vocabulary và tưởng
-    đó là từ ghép thật -> giữ gạch -> "transduc-tion". Lỗi tự củng cố chính nó.
+        "...sequence transduc-"     -> bỏ "transduc"  (nửa trái)
+        "tion models have been..."  -> bỏ "tion"      (nửa phải)
+
+    Không bỏ thì từ vựng tự nhiễm, và nhiễm theo cả hai chiều. Bỏ sót nửa phải
+    làm "clude", "ceptions", "structions" thành "từ có thật", rồi mọi phép kiểm
+    tra dựa vào từ vựng đều tin chúng — "in-clude" giữ nguyên gạch vì "clude"
+    trông như một từ. Lỗi tự củng cố chính nó.
     """
     vocab: set[str] = set()
+    prev_broke_word = False
     for line in lines:
         text = line.rstrip()
-        if text.endswith(_SOFT_HYPHENS):
-            text = text[:-1]
-            toks = _TOKEN_RE.findall(text)
-            toks = toks[:-1]  # nửa từ bị ngắt
-        else:
-            toks = _TOKEN_RE.findall(text)
+        breaks_word = text.endswith(_SOFT_HYPHENS)
+        toks = _TOKEN_RE.findall(text[:-1] if breaks_word else text)
+        if breaks_word:
+            toks = toks[:-1]
+        if prev_broke_word:
+            toks = toks[1:]
         vocab.update(w.lower() for w in toks)
+        prev_broke_word = breaks_word
     return vocab
+
+
+def _keeps_hyphen(left: str, right: str, vocabulary: set[str] | None) -> bool:
+    """Gạch nối cuối dòng giữa `left` và `right` là gạch của từ ghép thật?
+
+    Xem join_lines() để biết bốn bước bằng chứng và vì sao xếp theo thứ tự đó.
+    """
+    m = _TRAILING_WORD_RE.search(left)
+    if m is None:
+        return True  # không có chữ cái ngay trước gạch: không phải ngắt từ
+
+    head = m.group(1).lower()
+    if left[: m.start()].endswith(_SOFT_HYPHENS):
+        return True
+
+    if not vocabulary:
+        return False
+
+    tail_m = _LEADING_WORD_RE.match(right)
+    tail = tail_m.group(1).lower() if tail_m is not None else ""
+
+    if tail and (head + tail) in vocabulary:
+        return False
+
+    # Vế phải của từ ghép thật cũng là một từ ("in-context", "per-head"); vế
+    # phải của từ bị ngắt là mảnh vụn ("clude", "ceptions", "structions").
+    #
+    # Chỉ áp dụng khi vế TRÁI ngắn, vì đó là chỗ bước dưới hay sai: "in", "per",
+    # "of" vừa là tiền tố ngắt từ phổ biến nhất vừa là từ đứng riêng phổ biến
+    # nhất, nên bước dưới luôn thấy chúng "có trong từ vựng" và giữ nhầm gạch.
+    # Vế trái dài thì để bước dưới quyết định — "pose-indexed" có vế phải không
+    # bao giờ đứng riêng nhưng vẫn là từ ghép thật.
+    if len(head) <= SHORT_HEAD_MAX_CHARS and tail not in vocabulary:
+        return False
+
+    return head in vocabulary
 
 
 def join_lines(
@@ -161,9 +213,20 @@ def join_lines(
     Bỏ gạch vô điều kiện tạo ra "sequencealigned", "multihead" — sai chính tả và
     hỏng thuật ngữ. Giữ gạch vô điều kiện tạo ra "transduc- tion".
 
-    Phân biệt bằng CHÍNH TÀI LIỆU: nếu phần bên trái từng xuất hiện như một từ
-    đứng riêng ở chỗ khác ("sequence" có, "transduc" không) thì đó là từ ghép
-    thật. Rẻ, không cần từ điển, và tự thích nghi với thuật ngữ từng ngành.
+    Phân biệt bằng CHÍNH TÀI LIỆU, theo thứ tự bằng chứng mạnh dần:
+
+      1. Vế trái nằm ngay sau một gạch nối khác -> đang ở giữa một từ ghép nhiều
+         vế ("state-of-" + "the-art"). Giữ gạch.
+      2. Ghép liền hai vế ra một từ CÓ THẬT trong tài liệu -> đó là từ bị ngắt
+         dòng. Bỏ gạch. Đây là bằng chứng mạnh nhất: "per" + "formance" ra
+         "performance", từ xuất hiện 66 lần ở chỗ khác.
+      3. Vế trái từng đứng riêng ở chỗ khác ("sequence" có, "transduc" không)
+         -> từ ghép thật. Giữ gạch.
+      4. Còn lại: bỏ gạch. TeX ngắt từ nhiều hơn hẳn số từ ghép mới.
+
+    Bước 2 mới thêm; thiếu nó thì "ei-ther", "hu-man", "as-signed" lọt qua —
+    vế trái quá ngắn để tra được, nên luật cũ vô tình tra nhầm sang từ ĐỨNG
+    TRƯỚC nó và gần như luôn thấy có trong từ vựng.
     """
     last_text = next(
         (r for r in reversed(content) if isinstance(r, InlineText) and r.text), None
@@ -175,12 +238,9 @@ def join_lines(
     nxt = next_line_text.lstrip()
 
     if stripped.endswith(_SOFT_HYPHENS) and len(stripped) > 1 and nxt[:1].islower():
-        left = _TOKEN_RE.findall(stripped[:-1])
-        head = left[-1].lower() if left else ""
-        if vocabulary and head and head in vocabulary:
-            last_text.text = stripped        # từ ghép thật: giữ gạch
-        else:
-            last_text.text = stripped[:-1]   # gạch do ngắt dòng: bỏ đi
+        last_text.text = (
+            stripped if _keeps_hyphen(stripped[:-1], nxt, vocabulary) else stripped[:-1]
+        )
         return
 
     if not last_text.text.endswith((" ", NBSP)):

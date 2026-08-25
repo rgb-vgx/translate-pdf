@@ -153,5 +153,63 @@ def test_spans_text_matches_inline_path() -> None:
     assert spans_text(spans) == plain_text(spans_to_multiline_content(spans))
 
 
+# --------------------------------------------------------------------------- #
+# Gạch nối: bốn bước bằng chứng
+# --------------------------------------------------------------------------- #
+
+
+def test_short_left_part_does_not_borrow_the_previous_word() -> None:
+    """"...does not in-" + "clude" -> "include", không phải "in-clude".
+
+    Hồi quy cho một lỗi im lặng: luật cũ lấy token >= 3 chữ cái cuối cùng bên
+    trái gạch nối. Với vế trái hai chữ cái ("in", "ei", "hu") token đó là từ
+    ĐỨNG TRƯỚC nó — gần như luôn có trong từ vựng — nên gạch được giữ lại.
+    """
+    content: list = [InlineText(text="the model does not in-")]
+    join_lines(content, "clude variables", vocabulary={"the", "model", "does", "not"})
+    assert plain_text(content) == "the model does not in"
+
+
+def test_joined_form_present_in_document_wins() -> None:
+    """Ghép lại ra một từ CÓ THẬT trong tài liệu là bằng chứng mạnh nhất."""
+    content: list = [InlineText(text="their per-")]
+    join_lines(content, "formance improved", vocabulary={"performance", "per", "their"})
+    assert plain_text(content) == "their per"
+
+
+def test_compound_with_short_left_part_is_kept() -> None:
+    """"in-context" là từ ghép thật: vế phải cũng là một từ đứng riêng."""
+    content: list = [InlineText(text="we study in-")]
+    join_lines(content, "context learning", vocabulary={"context", "in", "learning"})
+    assert plain_text(content) == "we study in-"
+
+
+def test_multi_part_compound_keeps_its_hyphen() -> None:
+    """"state-of-" + "the-art": đã ở giữa một từ ghép nhiều vế."""
+    content: list = [InlineText(text="the state-of-")]
+    join_lines(content, "the-art model", vocabulary={"the", "state", "model"})
+    assert plain_text(content) == "the state-of-"
+
+
+def test_vocabulary_drops_both_halves_of_a_broken_word() -> None:
+    """Nửa PHẢI cũng phải bị loại, không chỉ nửa trái.
+
+    Bỏ sót nửa phải làm "clude", "ceptions", "structions" thành "từ có thật",
+    và mọi phép kiểm tra dựa vào từ vựng đều tin chúng.
+    """
+    vocab = document_vocabulary(
+        ["the model does not in-", "clude that variable", "other lines here"]
+    )
+    assert "clude" not in vocab
+    assert "in" not in vocab          # nửa trái, cũng bị loại
+    assert "variable" in vocab        # phần còn lại của dòng thì giữ
+
+
+def test_vocabulary_only_drops_the_line_right_after_a_break() -> None:
+    vocab = document_vocabulary(["ends with transduc-", "tion models", "models are good"])
+    assert "tion" not in vocab
+    assert "models" in vocab
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
