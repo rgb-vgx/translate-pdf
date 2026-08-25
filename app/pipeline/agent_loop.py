@@ -35,6 +35,7 @@ from app.domain.ports import (
 )
 from app.infrastructure.config import AppConfig, load_config
 from app.parsers.builder import build_ir
+from app.parsers.pdf.tables import find_table_regions
 from app.parsers.pdf.extractor import PyMuPDFExtractor, PyMuPDFPageSource
 from app.rendering.pdf.renderer import StrategyARenderer, StrategyBRenderer
 from app.rendering.engine import ColumnFlowLayoutEngine
@@ -312,7 +313,9 @@ class AgentLoopPipeline:
         # --- Build IR ---
         print("\n🧠 Building IR + reading order...")
         import sys
-        ir = build_ir(raw_pages, source_filename=Path(input_pdf).name, profile=profile)
+        table_regions = {i: find_table_regions(doc[i]) for i in range(src.page_count())}
+        ir = build_ir(raw_pages, source_filename=Path(input_pdf).name, profile=profile,
+                      table_regions=table_regions)
         state.ir = ir
         elements = list(ir.in_reading_order())
         print(f"   Elements: {len(ir.elements)}")

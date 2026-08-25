@@ -11,11 +11,18 @@ dependencies = [
 [project.optional-dependencies]
 # Chỉ tầng adapter mới cần các thư viện nặng. `app/domain` chạy được chỉ với pydantic.
 parsers = [
-    "pymupdf>=1.24",      # ⚠️ AGPL-3.0 — chốt license trước khi dùng thương mại (docs/07)
+    "pymupdf>=1.24",         # ⚠️ AGPL-3.0 — chốt license trước khi dùng thương mại (docs/07)
+    "pymupdf-layout>=1.28",  # layout ONNX: find_tables() thấy 3/3 bảng thay vì 1/3.
+                             # Cùng license AGPL/Artifex với pymupdf -> không phát
+                             # sinh quyết định pháp lý mới.
     "pikepdf>=9.0",
     "pypdfium2>=4.30",
     "numpy>=1.26",
     "pillow>=10.0",
+]
+
+docx = [
+    "python-docx>=1.1",   # xuất IR -> DOCX
 ]
 serving = [
     "fastapi>=0.111",
@@ -105,6 +112,12 @@ name = "P3 — Renderer chỉ nhận IR, không mở lại PDF gốc"
 type = "forbidden"
 source_modules = ["app.rendering"]
 forbidden_modules = ["app.parsers", "app.translation"]
+
+[[tool.importlinter.contracts]]
+name = "DOCX exporter chỉ nhận IR, không chạm PDF"
+type = "forbidden"
+source_modules = ["app.rendering.docx"]
+forbidden_modules = ["fitz", "pymupdf", "pypdfium2", "app.parsers"]
 
 [[tool.importlinter.contracts]]
 name = "Layout engine là hàm thuần — không chạm PDF"

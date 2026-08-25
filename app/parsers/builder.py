@@ -47,6 +47,7 @@ from app.domain.ir.models import (
     TextElement,
 )
 from app.domain.ports import RawExtraction
+from app.parsers.pdf.tables import build_table_element
 from app.layout.reading_order import (
     LayoutBlock,
     LineBlock,
@@ -693,6 +694,16 @@ def _regroup_reference_entries(elements: dict, pages: list) -> None:
                     pg.element_ids.remove(cont.id)
 
 
+def _inside(inner: BBox, outer: BBox, tol: float = 2.0) -> bool:
+    """inner nằm gọn trong outer (có dung sai)."""
+    return (
+        inner.x0 >= outer.x0 - tol
+        and inner.x1 <= outer.x1 + tol
+        and inner.y0 >= outer.y0 - tol
+        and inner.y1 <= outer.y1 + tol
+    )
+
+
 def _page_level_columns(order_result, page_w: float, page_h: float) -> list:
     """Hình học cột ở mức TRANG — khác với cột trong từng band.
 
@@ -1199,6 +1210,7 @@ def build_ir(
     *,
     source_filename: str = "",
     profile: DocumentProfile | None = None,
+    table_regions: dict[int, list] | None = None,
 ) -> DocumentIR:
     """Build DocumentIR từ list RawExtraction (kết quả của NativeExtractor).
 
@@ -1206,6 +1218,10 @@ def build_ir(
         raw_pages: Kết quả native extraction từng trang.
         source_filename: Tên file gốc.
         profile: DocumentProfile từ classifier (nếu có). Nếu None, dùng heuristic.
+        table_regions: {số trang: [TableRegion]} do app.parsers.pdf.tables tìm.
+            Builder không tự dò vì việc đó cần đối tượng trang của PyMuPDF, còn
+            builder chỉ làm việc trên RawExtraction. Block nằm trong vùng bảng
+            bị loại khỏi luồng text để nội dung không xuất hiện hai lần.
 
     Returns:
         DocumentIR hoàn chỉnh.
@@ -1235,6 +1251,8 @@ def build_ir(
 
     marginal_ids = detect_marginalia(pages_for_marginal)
 
+    table_regions = table_regions or {}
+
     for page_idx, raw in enumerate(raw_pages):
         blocks = raw_blocks_to_layout_blocks(raw)
         page_w = raw.size.width
@@ -1246,6 +1264,21 @@ def build_ir(
         for b in blocks:
             if b.id in marginal_ids:
                 b.is_marginal = True
+
+        # Bảng: dựng trước, rồi loại block bên trong khỏi luồng text.
+        # Không loại thì nội dung ô vừa nằm trong TableElement vừa nằm trong
+        # các paragraph rời — dịch hai lần và render đè lên nhau.
+        page_tables: list[Element] = []
+        for t_i, region in enumerate(table_regions.get(raw.page, [])):
+            tbl = build_table_element(
+                region, raw.blocks, page=raw.page,
+                element_id=f"p{raw.page}_tbl_{t_i}", reading_order=0,
+            )
+            if tbl is None:
+                continue
+            page_tables.append(tbl)
+            has_tables = True
+            blocks = [b for b in blocks if not _inside(b.bbox, tbl.bbox)]
 
         # Reading order
         order_result = order_page(blocks, page_w, page_h)
@@ -1302,6 +1335,15 @@ def build_ir(
 
             total_chars += raw.char_count
             total_fonts |= set(raw.fonts)
+
+        # Chèn bảng vào đúng vị trí đọc theo toạ độ y
+        for tbl in page_tables:
+            pos = sum(1 for e in page_elements if e.bbox.y0 < tbl.bbox.y0)
+            tbl.reading_order = reading_order
+            reading_order += 1
+            page_elements.insert(pos, tbl)
+            page_element_ids.insert(pos, tbl.id)
+            all_elements[tbl.id] = tbl
 
         # Tạo PageIR với band và column info
         bands_for_page = []
