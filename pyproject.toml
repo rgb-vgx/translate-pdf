@@ -65,10 +65,13 @@ root_package = "app"
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Tầng: workers -> adapters -> domain"
+name = "Tầng: orchestrator -> adapters -> domain"
 type = "layers"
 layers = [
-    "app.workers",
+    # app.pipeline và app.workers là tầng điều phối: chúng được phép biết tất cả.
+    # Đây là tầng DUY NHẤT có đặc quyền đó.
+    "app.cli",
+    "app.pipeline : app.workers",
     "app.api",
     "app.parsers | app.translation | app.rendering | app.validation",
     "app.layout",
