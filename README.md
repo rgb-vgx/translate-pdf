@@ -49,7 +49,7 @@
 
 ```bash
 python -m venv .venv && .venv/Scripts/pip install -e ".[dev]"
-pytest                    # 224 test
+pytest                    # 255 test
 lint-imports              # 7 contract kiến trúc
 ```
 
@@ -70,6 +70,27 @@ Cả hai chạy chung extractor, chung bộ dò bảng/hình, chung bộ dựng 
 ở đuôi. Nhờ vậy **chất lượng file Word là thước đo trực tiếp cho chất lượng
 IR**: không có bước dịch nào chen vào, nên mọi khác biệt so với bản gốc đều là
 lỗi của khâu hiểu tài liệu chứ không phải của mô hình.
+
+## Đo được, không phải cảm nhận
+
+```bash
+python tools/benchmark_pdf2word.py            # toàn bộ tests/input/
+```
+
+Độ đầy đủ tách làm HAI phép đo, vì hai bước hỏng theo hai kiểu khác nhau và
+gộp lại thì biết có lỗi mà không biết sửa ở đâu:
+
+| tài liệu | pdf → ir | ir → docx | hình | bảng | heading F1 |
+|---|---|---|---|---|---|
+| How AI Assistance (11tr) | 99.8% | 100% | 11 | 1/1 | 0.81 |
+| NIPS 2017 Attention (11tr) | 99.7% | 100% | 3 | **3/3** | 0.96 |
+| Prime Agent (16tr) | 99.9% | 100% | 13 | **1/1** | 0.95 |
+| ReWorld (16tr) | 99.9% | 100% | 55 | 6/7 | 0.96 |
+
+Số bảng so với số caption "Table N" của chính tài liệu đó. Heading F1 chấm theo
+nhãn trích từ bản DOCX thương mại — bản đó gán cả caption hình và dòng tác giả
+thành heading, nên 0.81 ở dòng đầu là chênh lệch quy ước chứ không phải lỗi.
+Chi tiết cách đọc các con số: [tools/benchmark_pdf2word.py](tools/benchmark_pdf2word.py).
 
 ## Kiến trúc được cưỡng chế bằng CI
 
@@ -100,6 +121,7 @@ cp1252. Chạy `set PYTHONUTF8=1` trước, hoặc dùng terminal UTF-8.
 | ADR-5 | Layout engine là **column-flow**, không phải per-box fitting | per-box fitting cho ra trang mà mỗi khối một cỡ chữ |
 | ADR-6 | Translation qua **external API** ở MVP | 12GB VRAM không đủ cho VLM + LLM dịch cùng lúc; và VLM là thứ *không nên* gửi ra ngoài |
 | ADR-7 | MVP = **modular monolith**, chỉ tách 2 process: worker CPU và **model server GPU** | GPU là tài nguyên serialize; tách để model load một lần, worker vẫn stateless |
+| ADR-8 | Bảng tìm từ **ba nguồn** (lưới, đường kẻ ngang, caption), chung một bộ kiểm tra lưới | mỗi nguồn mù một kiểu bảng: `find_tables` cần lưới, đường kẻ cần nét vẽ, bảng không kẻ chỉ còn caption làm bằng chứng |
 
 ## Bảy điều làm hệ thống này khác "OCR rồi dịch"
 
