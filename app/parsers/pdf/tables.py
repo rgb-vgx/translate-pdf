@@ -82,12 +82,19 @@ MIN_DATA_ROWS_FOR_COLUMNS = 3
 COLUMN_MERGE_SLACK_PT = 1.5
 """Hai khoảng cách nhau dưới ngưỡng này vẫn coi là cùng cột (dung sai làm tròn)."""
 
+RULED_MERGE_MIN_OVERLAP = 0.60
+"""Vùng theo đường kẻ phải trùng ngang ít nhất bấy nhiêu với vùng find_tables
+thì mới coi là cùng một bảng."""
+
+RULED_MERGE_MAX_GAP_PT = 40.0
+"""Thân bảng phải bắt đầu trong khoảng này dưới header. Xa hơn là một bảng khác
+trên cùng trang."""
+
 VRULE_MERGE_TOL_PT = 1.0
 """Đoạn kẻ dọc lệch nhau dưới ngưỡng này là cùng MỘT đường."""
 
 VRULE_MIN_HEIGHT_RATIO = 0.50
 """Đường kẻ phải phủ ít nhất tỉ lệ này chiều cao bảng mới là ranh giới cột."""
-"""Hai khoảng cách nhau dưới ngưỡng này vẫn coi là cùng cột (dung sai làm tròn)."""
 
 RULE_MAX_THICKNESS = 1.6
 """Nét dày hơn ngưỡng này không còn là đường kẻ bảng."""
@@ -151,14 +158,48 @@ def find_table_regions(page) -> list[TableRegion]:
     except Exception:  # noqa: BLE001 — thiếu pymupdf.layout hoặc PDF dị dạng
         pass
 
+    ruled = _regions_from_rules(page)
     if not regions:
-        regions = _regions_from_rules(page)
+        regions = ruled
+    else:
+        _extend_to_ruled_body(regions, ruled)
 
     # Gắn đường kẻ dọc nằm trong từng vùng
     vrules = [r for r in _iter_rules(page) if r[3] == "v"]
     for reg in regions:
         reg.vrules = _consolidate_vrules(vrules, reg.bbox)
     return regions
+
+
+def _extend_to_ruled_body(regions: list[TableRegion], ruled: list[TableRegion]) -> None:
+    """Nới vùng của find_tables xuống hết thân bảng theo đường kẻ ngang.
+
+    find_tables() đôi khi chỉ trả về DẢI HEADER: trên ReWorld, bốn bảng ra vùng
+    cao 12pt với hint 1 hàng, trong khi thân bảng nằm ngay bên dưới. Vùng một
+    hàng thì bị loại ngay ở bước "ít nhất 2 hàng", nên bảng biến mất hoàn toàn
+    và cả caption của nó thành mồ côi.
+
+    Không bỏ hẳn find_tables mà thay bằng đường kẻ, vì hai nguồn giỏi hai việc
+    khác nhau: find_tables ĐỊNH VỊ bảng chính xác (ít dương tính giả), đường kẻ
+    ngang cho biết bảng KÉO DÀI tới đâu. Lấy hợp của hai cái giữ được cả hai.
+    """
+    for reg in regions:
+        for other in ruled:
+            if reg.bbox.horizontal_overlap(other.bbox) < RULED_MERGE_MIN_OVERLAP:
+                continue
+            if other.bbox.y1 <= reg.bbox.y1 + 1.0:
+                continue
+            # Thân bảng phải BẮT ĐẦU ngay quanh header, nếu không đó là một
+            # bảng khác nằm phía dưới trên cùng trang.
+            if other.bbox.y0 > reg.bbox.y1 + RULED_MERGE_MAX_GAP_PT:
+                continue
+            reg.bbox = BBox(
+                x0=min(reg.bbox.x0, other.bbox.x0),
+                y0=min(reg.bbox.y0, other.bbox.y0),
+                x1=max(reg.bbox.x1, other.bbox.x1),
+                y1=max(reg.bbox.y1, other.bbox.y1),
+            )
+            reg.hint_rows = 0  # gợi ý số hàng của header không còn đúng cho cả bảng
 
 
 def _consolidate_vrules(vrules: list[tuple], region: BBox) -> list[float]:
@@ -683,10 +724,10 @@ def _looks_like_grid(cells: list[TableCell], *, strict: bool) -> tuple[bool, str
     một model nên chỉ cần điều kiện tối thiểu.
     """
     rows: dict[int, int] = {}
-    cols: dict[int, list[float]] = {}
+    cols: dict[int, list[tuple[float, float, float]]] = {}
     for c in cells:
         rows[c.row] = rows.get(c.row, 0) + 1
-        cols.setdefault(c.col, []).append(c.bbox.x0)
+        cols.setdefault(c.col, []).append((c.bbox.x0, c.bbox.cx, c.bbox.x1))
 
     multi = sum(1 for n in rows.values() if n >= 2) / max(1, len(rows))
     if multi <= 0.0:
@@ -697,13 +738,28 @@ def _looks_like_grid(cells: list[TableCell], *, strict: bool) -> tuple[bool, str
     if multi < MIN_MULTI_CELL_ROW_RATIO:
         return False, f"multi_cell_row_ratio={multi:.2f}"
 
-    aligned = sum(
-        1 for xs in cols.values()
-        if len(xs) < 2 or _pstdev(xs) < COLUMN_ALIGN_TOLERANCE_PT
-    ) / max(1, len(cols))
+    aligned = sum(1 for xs in cols.values() if _column_is_aligned(xs)) / max(1, len(cols))
     if aligned < MIN_COLUMN_ALIGN_RATIO:
         return False, f"column_align_ratio={aligned:.2f}"
     return True, ""
+
+
+def _column_is_aligned(edges: list[tuple[float, float, float]]) -> bool:
+    """Cột này có thẳng hàng không — theo mép TRÁI, TÂM hoặc mép PHẢI.
+
+    Chỉ đo mép trái là ngầm giả định mọi cột đều căn trái. Bảng 1 của bài NIPS
+    2017 căn GIỮA: nội dung ô lệch trái phải rất nhiều nhưng tâm thì thẳng đều.
+    Với giả định cũ, bảng đó ra tỉ lệ thẳng hàng 0.25 và bị loại — dù lưới dựng
+    ra đã đúng hoàn toàn 6x4. Cột số căn phải cũng gặp đúng vấn đề đó.
+
+    Bảng thật căn theo MỘT trong ba mốc; nhãn rải rác trong hình thì không theo
+    mốc nào, nên chốt vẫn giữ nguyên tác dụng lọc dương tính giả.
+    """
+    if len(edges) < 2:
+        return True
+    return any(
+        _pstdev([e[i] for e in edges]) < COLUMN_ALIGN_TOLERANCE_PT for i in (0, 1, 2)
+    )
 
 
 def _pstdev(xs: list[float]) -> float:
