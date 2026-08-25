@@ -20,7 +20,7 @@ import fitz
 from app.domain.ir.enums import ParserTier
 from app.domain.ir.geometry import BBox, Size
 from app.domain.ir.models import Asset, Issue
-from app.domain.document.text_quality import lexical_sanity
+from app.domain.document.text_quality import garbled_ratio, lexical_sanity
 from app.domain.ports import ImageRef, NativeExtractor, PageSource, RawExtraction
 
 
@@ -182,6 +182,7 @@ class PyMuPDFExtractor:
             tounicode_coverage=tounicode_cov,
             lexical_sanity=lexical_sanity(page_text),
             type3_ratio=type3_ratio,
+            garbled_ratio=garbled_ratio(page_text),
         )
 
     # -- chất lượng font -------------------------------------------------- #

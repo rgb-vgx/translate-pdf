@@ -1,6 +1,9 @@
 """Test cho Inspector.
 
-Dùng mock PageSource để test heuristics mà không cần PDF thật.
+Inspector nhận RawExtraction — kiểu của domain — nên test dựng thẳng fixture,
+không cần mock fitz.Document/Page nữa. Trước đây test phải giả lập chính cấu
+trúc dict của PyMuPDF, tức là test khoá chặt domain vào một thư viện bên thứ ba
+và che mất chỗ rò rỉ kiến trúc.
 """
 
 from __future__ import annotations
@@ -12,125 +15,59 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest  # noqa: E402
 
-from app.domain.document.inspector import (
+from app.domain.document.inspector import (  # noqa: E402
     InspectionReport,
     PageInspection,
+    _classify_font,
     inspect,
     inspect_page,
-    _classify_font,
 )
-from app.domain.ir.geometry import Size
+from app.domain.ir.enums import IssueCode  # noqa: E402
+from app.domain.ir.geometry import Size  # noqa: E402
+from app.domain.ports import RawExtraction  # noqa: E402
+
+A4 = Size(width=612, height=792)
 
 
 # --------------------------------------------------------------------------- #
-# Mock PageSource
+# Fixture builders — dựng RawExtraction, không mock thư viện nào
 # --------------------------------------------------------------------------- #
 
 
-class MockPage:
-    """Giả lập fitz.Page với get_text('dict') output."""
-
-    def __init__(self, blocks: list[dict]):
-        self._blocks = blocks
-
-    def get_text(self, spec: str, flags: int = 0) -> dict:
-        return {"blocks": self._blocks}
-
-    @property
-    def rotation(self) -> int:
-        return 0
+def span(text: str, font: str = "CMR10", size: float = 10.0,
+         bbox: tuple[float, float, float, float] = (100, 100, 500, 112)) -> dict:
+    return {"text": text, "font": font, "size": size, "flags": 0,
+            "color": 0, "bbox": list(bbox), "bold": False, "italic": False, "mono": False}
 
 
-class MockDoc:
-    """Giả lập fitz.Document."""
-
-    def __init__(self, pages: list[MockPage | None]):
-        self._pages = pages
-
-    def __getitem__(self, idx: int) -> MockPage:
-        p = self._pages[idx]
-        if p is None:
-            raise IndexError(f"Mock page {idx} is None")
-        return p
-
-    def __len__(self) -> int:
-        return len(self._pages)
-
-
-class MockPageSource:
-    """PageSource protocol với doc mock."""
-
-    def __init__(self, doc: MockDoc):
-        self.doc = doc
-
-    def page_count(self) -> int:
-        return len(self.doc)
-
-    def page_size(self, index: int) -> Size:
-        return Size(width=612, height=792)
-
-    def render(self, index: int, dpi: int = 150):
-        from app.domain.ports import ImageRef
-        return ImageRef(uri=f"page_{index}.png", width=100, height=100, dpi=dpi)
-
-    def crop(self, index: int, bbox, dpi: int = 150):
-        from app.domain.ports import ImageRef
-        return ImageRef(uri=f"page_{index}_crop.png", width=50, height=50, dpi=dpi)
-
-
-# --------------------------------------------------------------------------- #
-# Helpers
-# --------------------------------------------------------------------------- #
-
-
-def text_span(text: str, font: str = "CMR10", size: float = 10.0, flags: int = 0,
-              bbox: tuple[float, float, float, float] = (100, 100, 500, 112)) -> dict:
-    return {
-        "text": text,
-        "font": font,
-        "size": size,
-        "flags": flags,
-        "color": 0,
-        "bbox": list(bbox),
-        "ascender": 0.85,
-        "descender": -0.15,
-    }
-
-
-def text_line(text: str, font: str = "CMR10", size: float = 10.0,
-              y0: float = 100, y1: float = 112,
-              spans: list[dict] | None = None) -> dict:
+def line(text: str, font: str = "CMR10", size: float = 10.0,
+         y0: float = 100, y1: float = 112, x0: float = 100, x1: float = 500,
+         spans: list[dict] | None = None) -> dict:
     if spans is None:
-        spans = [text_span(text, font=font, size=size,
-                          bbox=(100, y0, 500, y1))]
-    return {
-        "bbox": [100.0, y0, 500.0, y1],
-        "wmode": 0,
-        "spans": spans,
-    }
+        spans = [span(text, font=font, size=size, bbox=(x0, y0, x1, y1))]
+    return {"bbox": [x0, y0, x1, y1], "wmode": 0, "spans": spans}
 
 
-def text_block(lines: list[dict], bbox: tuple[float, float, float, float] = (100, 100, 500, 200)) -> dict:
-    return {
-        "type": 0,
-        "bbox": list(bbox),
-        "number": 0,
-        "lines": lines,
-    }
+def text_block(lines: list[dict],
+               bbox: tuple[float, float, float, float] = (100, 100, 500, 200)) -> dict:
+    return {"type": "text", "bbox": list(bbox), "number": 0, "lines": lines}
 
 
 def image_block(bbox: tuple[float, float, float, float] = (100, 100, 500, 300)) -> dict:
-    return {
-        "type": 1,
-        "bbox": list(bbox),
-        "number": 0,
-        "width": int(bbox[2] - bbox[0]),
-        "height": int(bbox[3] - bbox[1]),
-    }
+    return {"type": "image", "bbox": list(bbox), "number": 0, "asset_id": "img0"}
+
+
+def page(blocks: list[dict], *, number: int = 0, size: Size = A4, **quality) -> RawExtraction:
+    chars = sum(
+        len(s.get("text", ""))
+        for b in blocks if b.get("type") == "text"
+        for l in b.get("lines", []) for s in l.get("spans", [])
+    )
+    return RawExtraction(page=number, size=size, blocks=blocks, char_count=chars, **quality)
 
 
 # --------------------------------------------------------------------------- #
-# Tests
+# Phân loại font
 # --------------------------------------------------------------------------- #
 
 
@@ -145,6 +82,12 @@ def test_classify_font_math() -> None:
     assert _classify_font("CMSY10") == "math"
 
 
+def test_math_font_checked_before_cmr() -> None:
+    """CMMI vừa khớp tiền tố 'cm' vừa là font toán — thứ tự kiểm tra quan trọng."""
+    assert _classify_font("CMMI10") == "math"
+    assert _classify_font("CMSY7") == "math"
+
+
 def test_classify_font_type3() -> None:
     assert _classify_font("Type3") == "type3"
 
@@ -154,153 +97,178 @@ def test_classify_font_other() -> None:
     assert _classify_font("TimesNewRoman") == "other"
 
 
-def test_inspect_single_text_page() -> None:
-    """Trang text đơn giản: 2 đoạn văn."""
-    blocks = [
-        text_block([text_line("Hello world", font="CMR10")],
-                   bbox=(100, 100, 500, 112)),
-        text_block([text_line("Second paragraph", font="CMBX10")],
-                   bbox=(100, 120, 500, 132)),
-    ]
-    doc = MockDoc([MockPage(blocks)])
-    src = MockPageSource(doc)
-
-    report = inspect(src)
-    assert report.n_pages == 1
-    assert report.cmr_ratio_global > 0
-    assert report.latex_origin > 0
-    assert report.native_text_usable is True
-    assert report.scanned_page_ratio == 0.0
+# --------------------------------------------------------------------------- #
+# inspect_page
+# --------------------------------------------------------------------------- #
 
 
-def test_inspect_text_plus_images() -> None:
-    """Trang có text + ảnh."""
-    blocks = [
-        text_block([text_line("Some text")]),
+def test_single_text_page() -> None:
+    p = page([
+        text_block([line("Hello world", font="CMR10")], bbox=(100, 100, 500, 112)),
+        text_block([line("Second paragraph", font="CMBX10")], bbox=(100, 120, 500, 132)),
+    ])
+    rep = inspect([p])
+    assert rep.n_pages == 1
+    assert rep.cmr_ratio_global == pytest.approx(1.0)
+    assert rep.latex_origin > 0.9
+    assert rep.native_text_usable is True
+    assert rep.scanned_page_ratio == 0.0
+
+
+def test_text_plus_images() -> None:
+    p = page([
+        text_block([line("Some text")]),
         image_block(bbox=(200, 300, 400, 500)),
         image_block(bbox=(200, 550, 400, 750)),
+    ])
+    rep = inspect([p])
+    assert rep.pages[0].image_count == 2
+    assert rep.pages[0].image_area_ratio > 0
+
+
+def test_scanned_page() -> None:
+    """Không text block, chỉ một ảnh phủ cả trang."""
+    rep = inspect([page([image_block(bbox=(0, 0, 612, 792))])])
+    assert rep.pages[0].text_chars == 0
+    assert rep.scanned_pages == 1
+    assert rep.scanned_page_ratio == 1.0
+
+
+def test_quality_metrics_come_from_extraction() -> None:
+    """Inspector KHÔNG tự đo ToUnicode — nó tiêu thụ số đo của tier 1."""
+    p = page([text_block([line("abc")])], tounicode_coverage=0.42,
+             lexical_sanity=0.31, type3_ratio=0.9, garbled_ratio=0.15)
+    insp = inspect_page(p)
+    assert insp.tounicode_coverage == pytest.approx(0.42)
+    assert insp.lexical_sanity == pytest.approx(0.31)
+    assert insp.type3_ratio == pytest.approx(0.9)
+    assert insp.has_garbled_text is True
+    assert insp.has_type3 is True
+
+
+def test_garbled_page_raises_issue_not_exception() -> None:
+    """Nguyên tắc P6: bất thường thành Issue, không thành exception."""
+    insp = inspect_page(page([text_block([line("abc")])], garbled_ratio=0.5))
+    codes = {i.code for i in insp.issues}
+    assert IssueCode.TEXT_GARBLED in codes
+
+
+def test_low_tounicode_raises_issue() -> None:
+    insp = inspect_page(page([text_block([line("abc")])], tounicode_coverage=0.1))
+    assert IssueCode.TOUNICODE_MISSING in {i.code for i in insp.issues}
+
+
+def test_invalid_page_size_is_reported_not_raised() -> None:
+    p = RawExtraction(page=0, size=Size(width=0.001, height=0.001), blocks=[])
+    insp = inspect_page(p)
+    assert IssueCode.PAGE_SIZE_INVALID in {i.code for i in insp.issues}
+
+
+def test_malformed_blocks_do_not_crash() -> None:
+    """PDF là untrusted input — block dị dạng không được làm chết pipeline."""
+    p = RawExtraction(page=0, size=A4, blocks=[
+        {"type": "text", "bbox": [0, 0, 10, 10], "lines": [{"spans": [{"size": "không-phải-số"}]}]},
+        {"type": "text"},  # thiếu hẳn bbox và lines
+    ])
+    insp = inspect_page(p)
+    assert isinstance(insp, PageInspection)
+
+
+def test_empty_page() -> None:
+    rep = inspect([page([])])
+    assert rep.n_pages == 1
+    assert rep.pages[0].text_chars == 0
+    assert rep.pages[0].image_count == 0
+
+
+def test_no_pages_at_all() -> None:
+    rep = inspect([])
+    assert rep.n_pages == 0
+    assert isinstance(rep, InspectionReport)
+
+
+# --------------------------------------------------------------------------- #
+# latex_origin — noisy-OR
+# --------------------------------------------------------------------------- #
+
+
+def test_latex_origin_high_for_computer_modern() -> None:
+    """Paper toàn Computer Modern phải gần 1.0, không phải 0.45.
+
+    Đây là hồi quy cho lỗi cũ: công thức tổng có trọng số nén thang điểm khiến
+    mọi ngưỡng downstream (docs/01 dùng 0.6) không bao giờ chạm tới.
+    """
+    p = page([
+        text_block([line("LaTeX document", font="CMR10")]),
+        text_block([line("Math inline", font="CMMI10")]),
+    ])
+    rep = inspect([p])
+    assert rep.latex_origin > 0.90
+
+
+def test_latex_origin_low_for_office_fonts() -> None:
+    p = page([
+        text_block([line("Arial document", font="ArialMT")]),
+        text_block([line("Times paragraph", font="TimesNewRoman")]),
+    ])
+    rep = inspect([p])
+    assert rep.latex_origin < 0.2
+
+
+def test_latex_origin_single_strong_signal_is_enough() -> None:
+    """Noisy-OR: một nhân chứng mạnh là đủ, không cần cả ba tín hiệu."""
+    only_type3 = inspect([page([text_block([line("x", font="Type3Font")])])])
+    assert only_type3.latex_origin > 0.8
+
+
+def test_latex_signals_do_not_cancel_out() -> None:
+    """Thêm tín hiệu LaTeX không bao giờ được LÀM GIẢM điểm."""
+    cmr_only = inspect([page([text_block([line("a", font="CMR10")])])]).latex_origin
+    cmr_math = inspect([page([
+        text_block([line("a", font="CMR10")]),
+        text_block([line("b", font="CMMI10")]),
+    ])]).latex_origin
+    assert cmr_math >= cmr_only - 1e-9
+
+
+# --------------------------------------------------------------------------- #
+# Tổng hợp nhiều trang
+# --------------------------------------------------------------------------- #
+
+
+def test_multi_page_scanned_ratio() -> None:
+    pages = [page([text_block([line(f"Page {i} content")])], number=i) for i in range(2)]
+    pages += [page([image_block(bbox=(0, 0, 612, 792))], number=i) for i in (2, 3)]
+    rep = inspect(pages)
+    assert rep.n_pages == 4
+    assert rep.scanned_pages == 2
+    assert rep.scanned_page_ratio == 0.5
+    assert rep.native_text_usable is False  # 0.5 không < 0.5
+
+
+def test_native_text_unusable_when_lexical_low() -> None:
+    """Text có mặt nhưng là chuỗi rác -> phải escalate, không được im lặng dịch."""
+    pages = [page([text_block([line("zzz")])], number=i, lexical_sanity=0.1) for i in range(3)]
+    rep = inspect(pages)
+    assert rep.min_lexical_sanity == pytest.approx(0.1)
+    assert rep.native_text_usable is False
+
+
+def test_issues_bubble_up_to_report() -> None:
+    pages = [page([text_block([line("a")])], number=i, garbled_ratio=0.4) for i in range(2)]
+    rep = inspect(pages)
+    assert rep.pages_with_garbled == 2
+    assert IssueCode.TEXT_GARBLED in {i.code for i in rep.issues}
+
+
+def test_fonts_aggregated_across_pages() -> None:
+    pages = [
+        page([text_block([line("a", font="CMR10")])], number=0),
+        page([text_block([line("b", font="CMBX12")])], number=1),
     ]
-    doc = MockDoc([MockPage(blocks)])
-    src = MockPageSource(doc)
-
-    report = inspect(src)
-    assert report.n_pages == 1
-    assert report.pages[0].image_count == 2
-    assert report.pages[0].image_area_ratio > 0
-
-
-def test_inspect_scanned_page() -> None:
-    """Trang scanned: không text blocks, nhiều ảnh."""
-    blocks = [
-        image_block(bbox=(0, 0, 612, 792)),
-    ]
-    doc = MockDoc([MockPage(blocks)])
-    src = MockPageSource(doc)
-
-    report = inspect(src)
-    assert report.pages[0].text_chars == 0
-    assert report.scanned_pages >= 1
-
-
-def test_inspect_garbled_text() -> None:
-    """Text bị lỗi ToUnicode: ký tự ngoài BMP."""
-    span = text_span("�abc", font="Helvetica")
-    blocks = [text_block([text_line("", spans=[span])])]
-    doc = MockDoc([MockPage(blocks)])
-    src = MockPageSource(doc)
-
-    report = inspect(src)
-    # garbled detection phụ thuộc vào nội dung span
-    page = report.pages[0]
-    assert page.text_chars == 4
-
-
-def test_inspect_multi_column_suspected() -> None:
-    """2 cột: text x_min và x_max rất khác nhau, coverage thấp."""
-    # Column 1: x từ 72 đến 294
-    # Column 2: x từ 318 đến 540
-    # Tổng coverage = (540-72)/612 = 0.76 — vẫn cao
-    # Nhưng mỗi block riêng lẻ hẹp
-    col1_blocks = [
-        text_block([text_line(f"Left col line {i}")],
-                   bbox=(72, 100 + i * 15, 294, 112 + i * 15))
-        for i in range(4)
-    ]
-    col2_blocks = [
-        text_block([text_line(f"Right col line {i}")],
-                   bbox=(318, 150 + i * 15, 540, 162 + i * 15))
-        for i in range(4)
-    ]
-    doc = MockDoc([MockPage(col1_blocks + col2_blocks)])
-    src = MockPageSource(doc)
-
-    report = inspect(src)
-    # Multi-column không được phát hiện nếu coverage vẫn đủ rộng
-    # Với test này các block phủ xuyên suốt chiều ngang
-    assert report.pages[0].text_x_min <= 100 or report.pages[0].text_x_max >= 500
-
-
-def test_inspect_latex_origin_high() -> None:
-    """PDF đầu đủ CMR font → LaTeX."""
-    blocks = [
-        text_block([text_line("LaTeX document", font="CMR10")]),
-        text_block([text_line("Math inline", font="CMMI10")]),
-    ]
-    doc = MockDoc([MockPage(blocks)])
-    src = MockPageSource(doc)
-
-    report = inspect(src)
-    # CMR10 = cmr (score 0.45) + CMMI10 = math (score 0.20) = 0.65 / 2 = 0.325
-    assert report.latex_origin >= 0.3
-    assert report.cmr_ratio_global > 0
-
-
-def test_inspect_latex_origin_low() -> None:
-    """PDF không có CMR font → không phải LaTeX."""
-    blocks = [
-        text_block([text_line("Arial document", font="ArialMT")]),
-        text_block([text_line("Times paragraph", font="TimesNewRoman")]),
-    ]
-    doc = MockDoc([MockPage(blocks)])
-    src = MockPageSource(doc)
-
-    report = inspect(src)
-    assert report.latex_origin < 0.2
-
-
-def test_inspect_multi_page() -> None:
-    """Nhiều trang: scanned ratio đúng."""
-    pages = []
-    for i in range(4):
-        if i < 2:
-            # Text pages
-            blocks = [text_block([text_line(f"Page {i} content")])]
-        else:
-            # Scanned pages
-            blocks = [image_block()]
-        pages.append(MockPage(blocks))
-
-    doc = MockDoc(pages)
-    src = MockPageSource(doc)
-
-    report = inspect(src)
-    assert report.n_pages == 4
-    assert report.scanned_pages == 2
-    assert report.scanned_page_ratio == 0.5
-    # native_text_usable = scanned_ratio < 0.50: 0.5 is NOT < 0.5
-    assert report.native_text_usable is False
-
-
-def test_inspect_empty_page() -> None:
-    """Trang trống không gây lỗi."""
-    blocks: list = []
-    doc = MockDoc([MockPage(blocks)])
-    src = MockPageSource(doc)
-
-    report = inspect(src)
-    assert report.n_pages == 1
-    assert report.pages[0].text_chars == 0
-    assert report.pages[0].image_count == 0
+    rep = inspect(pages)
+    assert set(rep.all_fonts_global) == {"CMR10", "CMBX12"}
+    assert rep.total_unique_fonts == 2
 
 
 if __name__ == "__main__":

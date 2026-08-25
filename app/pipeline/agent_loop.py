@@ -288,19 +288,21 @@ class AgentLoopPipeline:
         print(f"📃 Pages: {src.page_count()}")
         print(f"🌐 {cfg.translation.source_lang} → {cfg.translation.target_lang}")
 
-        # --- Inspect + Classify ---
-        print("\n🔎 Inspecting document...")
-        inspection = inspect(src)
-        profile, primary = classify_to_profile(inspection)
-        state.profile = profile
-        print(f"   Classification: {primary.value}")
-
         # --- Extract ---
+        # Extract TRƯỚC inspect: Inspector nhận RawExtraction (kiểu của domain)
+        # thay vì thò tay vào fitz.Document. Đổi lại còn bỏ được một lượt duyệt
+        # toàn tài liệu.
         print("\n🔍 Extracting text...")
         raw_pages = []
         for i in range(src.page_count()):
-            raw = extractor.extract(src, i)
-            raw_pages.append(raw)
+            raw_pages.append(extractor.extract(src, i))
+
+        # --- Inspect + Classify ---
+        print("\n🔎 Inspecting document...")
+        inspection = inspect(raw_pages)
+        profile, primary = classify_to_profile(inspection)
+        state.profile = profile
+        print(f"   Classification: {primary.value}")
 
         # --- Build IR ---
         print("\n🧠 Building IR + reading order...")

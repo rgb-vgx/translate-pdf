@@ -132,10 +132,13 @@ class RawExtraction(BaseModel):
     drawings: list[dict] = Field(default_factory=list)
     links: list[dict] = Field(default_factory=list)
     fonts: list[str] = Field(default_factory=list)
+    # Chỉ số chất lượng text — do adapter tier 1 đo, Inspector tiêu thụ.
+    # Xem app/domain/document/text_quality.py.
     char_count: int = 0
     tounicode_coverage: float = 1.0
     lexical_sanity: float = 1.0
     type3_ratio: float = 0.0
+    garbled_ratio: float = 0.0
 
 
 @runtime_checkable

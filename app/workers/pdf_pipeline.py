@@ -103,18 +103,6 @@ def run_pipeline(
     # ---------------------------------------------------------------
     # 3. Inspect + Classify (Document Understanding)
     # ---------------------------------------------------------------
-    print("🔎 Inspecting document...")
-    inspection = inspect(src)
-    profile, primary = classify_to_profile(inspection)
-    print(f"   Classification: {primary.value}")
-    print(f"   LaTeX origin: {profile.latex_origin:.2f}, Academic: {profile.academic_score:.2f}")
-    print(f"   Scanned ratio: {profile.scanned_page_ratio:.2f}")
-    if debug:
-        print(f"   Signals: {profile.signals}")
-
-    # ---------------------------------------------------------------
-    # 4. Extract native — từng trang
-    # ---------------------------------------------------------------
     print("🔍 Extracting text...")
     raw_pages = []
     for i in range(src.page_count()):
@@ -122,6 +110,15 @@ def run_pipeline(
         raw_pages.append(raw)
         if debug or i < 3:
             print(f"   Page {i}: {raw.char_count} chars, {len(raw.blocks)} blocks")
+
+    print("🔎 Inspecting document...")
+    inspection = inspect(raw_pages)
+    profile, primary = classify_to_profile(inspection)
+    print(f"   Classification: {primary.value}")
+    print(f"   LaTeX origin: {profile.latex_origin:.2f}, Academic: {profile.academic_score:.2f}")
+    print(f"   Scanned ratio: {profile.scanned_page_ratio:.2f}")
+    if debug:
+        print(f"   Signals: {profile.signals}")
 
     # ---------------------------------------------------------------
     # 5. Build IR + reading order
