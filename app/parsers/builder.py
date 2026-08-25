@@ -109,6 +109,38 @@ APPENDIX_RE = re.compile(r"^\s*[Aa]ppendix\s")
 _CAPTION_TAIL = r"\s*\d+(?:\.\d+)?\s*[:.–—-]"
 FIGURE_CAPTION_RE = re.compile(rf"^\s*(?:Fig(?:ure)?)\.?{_CAPTION_TAIL}", re.I)
 TABLE_CAPTION_RE = re.compile(rf"^\s*(?:Table|Bảng){_CAPTION_TAIL}", re.I)
+
+#: Có nhà xuất bản KHÔNG dùng dấu phân cách: "Figure 1 ReWorld follows camera
+#: intents". Mẫu này một mình quá rộng — nó khớp luôn câu thân bài "Table 2
+#: summarizes our results" — nên chỉ dùng kèm HAI chốt:
+#:
+#:   - sau số phải là chữ HOA hoặc "(", tức chỗ bắt đầu một câu mới;
+#:   - cỡ chữ phải NHỎ HƠN thân bài.
+#:
+#: Chốt thứ hai mới là chốt thật: hầu hết nhà xuất bản đặt caption nhỏ hơn thân
+#: bài, còn câu thân bài nhắc đến bảng thì đương nhiên cùng cỡ với thân bài.
+_CAPTION_TAIL_BARE = r"\s+\d+(?:\.\d+)?\s+(?=[A-Z(])"
+FIGURE_CAPTION_BARE_RE = re.compile(rf"^\s*(?:Fig(?:ure)?)\.?{_CAPTION_TAIL_BARE}")
+TABLE_CAPTION_BARE_RE = re.compile(rf"^\s*(?:Table|Bảng){_CAPTION_TAIL_BARE}")
+
+CAPTION_MAX_FONT_RATIO = 0.97
+"""Caption không dấu phân cách chỉ được nhận khi cỡ chữ dưới ngưỡng này so với
+thân bài."""
+
+
+def looks_like_caption(text: str, font_size: float, body_font_size: float) -> bool:
+    """Block này là caption của hình/bảng?
+
+    Dùng chung cho mọi nhánh phân loại — hai định nghĩa lệch nhau sẽ cho ra
+    caption được nhận ở chỗ này và bị bỏ ở chỗ kia.
+    """
+    if FIGURE_CAPTION_RE.match(text) or TABLE_CAPTION_RE.match(text):
+        return True
+    # Chưa biết cỡ thân bài thì KHÔNG đoán: mẫu không dấu phân cách một mình
+    # quá rộng, và đoán sai ở đây biến câu thân bài thành caption.
+    if body_font_size <= 0 or font_size > body_font_size * CAPTION_MAX_FONT_RATIO:
+        return False
+    return bool(FIGURE_CAPTION_BARE_RE.match(text) or TABLE_CAPTION_BARE_RE.match(text))
 EQUATION_NUMBER_RE = re.compile(r"\(\s*\d+(?:\.\d+)*\s*\)\s*$")
 AUTHOR_AFFIL_RE = re.compile(r"[@]|(?:University|Institute|Laboratory|Inc\.|Corp\.|Ltd\.)")
 
@@ -244,9 +276,7 @@ def _classify_block_kind(
     # ---------------------------------------------------------------
     # 8. Figure/Table caption
     # ---------------------------------------------------------------
-    if FIGURE_CAPTION_RE.match(text_stripped):
-        return ElementType.CAPTION, None, None
-    if TABLE_CAPTION_RE.match(text_stripped):
+    if looks_like_caption(text_stripped, font_size, body_font_size):
         return ElementType.CAPTION, None, None
 
     # ---------------------------------------------------------------
@@ -575,7 +605,7 @@ def _classify_block_text_type(
                 return ElementType.CODE_BLOCK, None
 
     # --- Caption ---
-    if FIGURE_CAPTION_RE.match(text_stripped) or TABLE_CAPTION_RE.match(text_stripped):
+    if looks_like_caption(text_stripped, max_fs, body_font_size):
         return ElementType.CAPTION, None
 
     # --- Heading: số mục ở đầu, có hoặc không kèm tiêu đề trên cùng dòng ---

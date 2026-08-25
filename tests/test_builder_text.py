@@ -22,6 +22,7 @@ from app.domain.ir.enums import ParserTier  # noqa: E402
 from app.layout.reading_order import LineBlock  # noqa: E402
 from app.parsers.builder import (  # noqa: E402
     HEADING_TITLED_RE,
+    looks_like_caption,
     _relabel_subfigure_captions,
     _infer_heading_level,
     _join_lines,
@@ -257,6 +258,39 @@ def test_label_far_below_the_figure_is_not_relabelled() -> None:
     }
     _relabel_subfigure_captions(els)
     assert els["item"].type is ElementType.LIST_ITEM
+
+
+# --------------------------------------------------------------------------- #
+# Caption không có dấu phân cách sau số
+# --------------------------------------------------------------------------- #
+
+
+def test_caption_with_separator_needs_no_font_evidence() -> None:
+    assert looks_like_caption("Figure 1: Overview of the model", 10.0, 10.0)
+    assert looks_like_caption("Table 3 — Results", 10.0, 10.0)
+
+
+def test_bare_caption_accepted_when_smaller_than_body() -> None:
+    """Có nhà xuất bản viết "Figure 1 ReWorld follows..." không dấu phân cách.
+
+    Không nhận dạng này thì cả 9 caption hình của tài liệu đó biến mất, và mọi
+    hình trong bản Word không còn chú thích.
+    """
+    assert looks_like_caption("Figure 1 ReWorld follows camera intents", 8.97, 10.06)
+
+
+def test_bare_caption_rejected_at_body_size() -> None:
+    """"Table 2 summarizes our results" là câu thân bài, không phải caption."""
+    assert not looks_like_caption("Table 2 Summarizes our results", 10.06, 10.06)
+
+
+def test_bare_form_needs_a_capital_after_the_number() -> None:
+    assert not looks_like_caption("Table 3 reports per-trajectory error", 9.0, 10.06)
+
+
+def test_bare_caption_without_body_size_is_rejected() -> None:
+    """Chưa biết cỡ thân bài thì không đoán — mẫu này một mình quá rộng."""
+    assert not looks_like_caption("Figure 1 ReWorld follows camera intents", 8.97, 0.0)
 
 
 if __name__ == "__main__":
