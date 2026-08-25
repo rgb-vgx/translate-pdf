@@ -36,3 +36,9 @@ models/
 .idea/
 Thumbs.db
 Desktop.ini
+
+# conf.json chứa API key — commit conf.example.json thay thế
+conf/conf.json
+
+# PDF đầu vào để test (bản quyền của tác giả, không commit)
+tests/input/

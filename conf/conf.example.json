@@ -1,0 +1,52 @@
+{
+  "$schema": "./conf.schema.json",
+  "_version": "1.1",
+  "_description": "MẪU cấu hình — copy thành conf.json rồi điền api_key. KHÔNG đặt bí mật vào file này.",
+  "translation": {
+    "provider": "openai_compat",
+    "base_url": "${TRANSLATION_BASE_URL:-http://localhost:20128/v1}",
+    "api_key": "${TRANSLATION_API_KEY}",
+    "model": "${TRANSLATION_MODEL:-oc/mimo-v2.5-free}",
+    "default_params": {
+      "temperature": 0.0,
+      "max_tokens": 4096
+    },
+    "timeout_seconds": 120,
+    "concurrency": 6,
+    "max_retries": 2,
+    "source_lang": "en",
+    "target_lang": "vi"
+  },
+  "vlm": {
+    "provider": "openai_compat",
+    "base_url": "${VLM_BASE_URL:-http://localhost:20128/v1}",
+    "api_key": "${VLM_API_KEY}",
+    "model": "${VLM_MODEL:-Qwen3-VL-32B-AWQ}",
+    "default_params": {
+      "temperature": 0.1,
+      "max_tokens": 4096
+    },
+    "timeout_seconds": 120,
+    "mode": "fallback",
+    "max_pages_per_job": 10,
+    "max_page_ratio": 0.3,
+    "prompts": {
+      "ocr": "Hãy thực hiện OCR cho ảnh này.\n\nYêu cầu:\n- Ghi nguyên văn toàn bộ văn bản nhìn thấy.\n- Giữ nguyên xuống dòng, dấu câu và ký tự đặc biệt.\n- Không sửa lỗi chính tả.\n- Không dịch, không tóm tắt, không diễn giải.\n- Nếu có phần không đọc được, ghi [không rõ].\n- Chỉ trả về nội dung được trích xuất, không thêm lời giải thích.",
+      "layout_analysis": "Phân tích bố cục của trang tài liệu này. Xác định các vùng: văn bản thường, tiêu đề, hình ảnh, bảng biểu, công thức toán, chú thích. Trả về danh sách JSON với các trường: label (tên vùng), bbox (tọa độ [x0,y0,x1,y1] theo point, gốc trên-trái), và order (thứ tự đọc).",
+      "table_extraction": "Trích xuất toàn bộ nội dung và cấu trúc của bảng trong ảnh này. Trả về định dạng HTML table hoàn chỉnh với rowspan, colspan và nội dung các ô. Giữ nguyên số liệu và ký tự đặc biệt.",
+      "formula_recognition": "Nhận dạng công thức toán học trong ảnh này. Trả về biểu diễn LaTeX. Nếu không thể, trả về plain text mô tả công thức.",
+      "reading_order": "Xác định thứ tự đọc của các khối văn bản trên trang. Liệt kê từng khối theo thứ tự từ trên xuống, từ trái sang phải. Mỗi khối gồm nội dung và tọa độ bounding box.",
+      "visual_validation": "So sánh ảnh gốc và ảnh đã dịch. Kiểm tra: text bị tràn khung, nội dung bị thiếu, text chồng lên nhau, bảng bị vỡ, layout sai lệch. Trả về danh sách lỗi nếu có."
+    },
+    "image": {
+      "max_size_mb": 20,
+      "supported_formats": [
+        "png",
+        "jpg",
+        "jpeg",
+        "gif"
+      ],
+      "default_mime": "image/png"
+    }
+  }
+}

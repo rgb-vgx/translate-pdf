@@ -1,0 +1,78 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://pdf-translate/conf.schema.json",
+  "type": "object",
+  "required": ["translation", "vlm"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "_version": { "type": "string" },
+    "_description": { "type": "string" },
+
+    "translation": {
+      "type": "object",
+      "required": ["base_url", "api_key", "model"],
+      "properties": {
+        "provider": { "type": "string" },
+        "base_url": { "type": "string" },
+        "api_key": { "type": "string" },
+        "model": { "type": "string" },
+        "default_params": {
+          "type": "object",
+          "properties": {
+            "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
+            "max_tokens": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "timeout_seconds": { "type": "integer", "minimum": 1 },
+        "concurrency": { "type": "integer", "minimum": 1 },
+        "max_retries": { "type": "integer", "minimum": 0 },
+        "source_lang": { "type": "string", "minLength": 2 },
+        "target_lang": { "type": "string", "minLength": 2 }
+      }
+    },
+
+    "vlm": {
+      "type": "object",
+      "required": ["base_url", "api_key", "model"],
+      "properties": {
+        "provider": { "type": "string" },
+        "base_url": { "type": "string" },
+        "api_key": { "type": "string" },
+        "model": { "type": "string" },
+        "default_params": {
+          "type": "object",
+          "properties": {
+            "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
+            "max_tokens": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "timeout_seconds": { "type": "integer", "minimum": 1 },
+        "mode": { "type": "string", "enum": ["fallback", "always", "off"] },
+        "max_pages_per_job": { "type": "integer", "minimum": 0 },
+        "max_page_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "prompts": {
+          "type": "object",
+          "description": "Prompt templates cho từng tác vụ VLM",
+          "additionalProperties": { "type": "string" },
+          "required": ["ocr"]
+        },
+        "image": {
+          "type": "object",
+          "properties": {
+            "max_size_mb": { "type": "integer", "minimum": 1 },
+            "supported_formats": { "type": "array", "items": { "type": "string" } },
+            "default_mime": { "type": "string" }
+          }
+        }
+      }
+    },
+
+    "proxy": {
+      "type": "object",
+      "properties": {
+        "http": { "type": "string" },
+        "https": { "type": "string" }
+      }
+    }
+  }
+}
