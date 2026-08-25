@@ -21,6 +21,7 @@ from app.layout.reading_order import (  # noqa: E402
     detect_marginalia,
     evaluate_order,
     is_continuation,
+    is_list_item,
     merge_lines_into_paragraphs,
     order_page,
 )
@@ -233,6 +234,68 @@ def test_not_continuation_when_sentence_ended() -> None:
     prev_last = line("p", 700, "the encoder maps an input sequence of symbols.")
     next_first = line("n", 100, "The decoder then generates", x0=318.0, x1=540.0)
     assert not is_continuation(prev_last, next_first, column_width=col_w)
+
+
+# --------------------------------------------------------------------------- #
+# Mục danh sách: thụt lề NGƯỢC với đoạn văn
+# --------------------------------------------------------------------------- #
+
+
+def test_bullet_continuation_stays_in_same_item() -> None:
+    """Dòng nối của mục danh sách thụt vào, nhưng KHÔNG mở đoạn mới.
+
+    Hồi quy: luật "thụt lề = đoạn mới" cắt đôi mọi mục danh sách dài hơn một
+    dòng. Nặng hơn cả việc mất cấu trúc, từ bị ngắt bằng gạch nối ở cuối dòng
+    khi đó không còn cách nào nối lại — "deduc-" và "tion." nằm ở hai đoạn.
+    """
+    col_w = 222.0
+    lines = [
+        line("l1", 100, "• High-cost AI: Each request incurred a deduc-"),
+        line("l2", 112, "tion of 0.18 points.", x0=80.5, x1=140.0),
+    ]
+    paras = merge_lines_into_paragraphs(lines, column_width=col_w, line_height=12.0)
+    assert len(paras) == 1
+
+
+def test_next_bullet_starts_new_item() -> None:
+    col_w = 222.0
+    lines = [
+        line("l1", 100, "• First item runs to the end of the column here"),
+        line("l2", 112, "and wraps onto a second line.", x0=80.5, x1=200.0),
+        line("l3", 124, "• Second item begins."),
+    ]
+    paras = merge_lines_into_paragraphs(lines, column_width=col_w, line_height=12.0)
+    assert [len(p) for p in paras] == [2, 1]
+
+
+def test_deep_indent_after_bullet_still_splits() -> None:
+    """Thụt sâu là cấu trúc khác (trích dẫn, khối mã), không phải dòng nối."""
+    col_w = 222.0
+    lines = [
+        line("l1", 100, "• An item that ends without a full stop here"),
+        line("l2", 112, "deeply indented block of a different kind", x0=140.0),
+    ]
+    paras = merge_lines_into_paragraphs(lines, column_width=col_w, line_height=12.0)
+    assert len(paras) == 2
+
+
+def test_plain_paragraph_indent_still_splits() -> None:
+    """Đoạn văn thường: thụt đầu dòng VẪN mở đoạn mới — luật cũ không bị nới."""
+    col_w = 222.0
+    lines = [
+        line("l1", 100, "a paragraph without any list marker at its start"),
+        line("l2", 112, "    a new paragraph starts indented", x0=87.0),
+    ]
+    paras = merge_lines_into_paragraphs(lines, column_width=col_w, line_height=12.0)
+    assert len(paras) == 2
+
+
+def test_is_list_item_recognises_common_markers() -> None:
+    assert is_list_item("• bullet")
+    assert is_list_item("1. numbered")
+    assert is_list_item("(a) lettered")
+    assert not is_list_item("Normal sentence text.")
+    assert not is_list_item("")
 
 
 # --------------------------------------------------------------------------- #

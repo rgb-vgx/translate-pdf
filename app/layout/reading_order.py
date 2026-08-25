@@ -49,6 +49,9 @@ MARGINALIA_PAGE_RATIO = 0.40
 
 PARAGRAPH_GAP_RATIO = 0.65
 PARAGRAPH_INDENT_MIN = 4.0
+HANGING_INDENT_MAX_RATIO = 2.0
+"""Trần cho phần thụt của dòng nối trong mục danh sách, theo bội chiều cao dòng.
+Rộng hơn thế thì đó là thụt lề của một cấu trúc khác, không phải dấu đầu dòng."""
 PARAGRAPH_SIZE_DELTA = 0.6
 SHORT_LAST_LINE_RATIO = 0.85
 FULL_LINE_RATIO = 0.90
@@ -459,9 +462,18 @@ class LineBlock:
 
 
 def should_start_paragraph(
-    prev: LineBlock, cur: LineBlock, *, column_width: float, line_height: float
+    prev: LineBlock,
+    cur: LineBlock,
+    *,
+    column_width: float,
+    line_height: float,
+    head: LineBlock | None = None,
 ) -> tuple[bool, str]:
-    """Quyết định `cur` mở đoạn mới. Trả (quyết định, lý do) để debug được."""
+    """Quyết định `cur` mở đoạn mới. Trả (quyết định, lý do) để debug được.
+
+    `head` là dòng ĐẦU của đoạn đang mở. Cần nó vì thụt lề chỉ đọc được khi so
+    với dòng đầu đoạn, không phải với dòng ngay trước.
+    """
     gap = cur.bbox.y0 - prev.bbox.y1
     if gap > PARAGRAPH_GAP_RATIO * line_height:
         return True, "gap"
@@ -469,15 +481,53 @@ def should_start_paragraph(
         return True, "font_size"
     if cur.font_family and prev.font_family and cur.font_family != prev.font_family:
         return True, "font_family"
-    if cur.bbox.x0 - prev.bbox.x0 > PARAGRAPH_INDENT_MIN:
-        return True, "indent"
     if _LIST_MARKER.match(cur.text):
         return True, "list_marker"
+    if _is_hanging_indent(head or prev, cur, line_height=line_height):
+        return False, ""
+    if cur.bbox.x0 - prev.bbox.x0 > PARAGRAPH_INDENT_MIN:
+        return True, "indent"
     # Tín hiệu mạnh nhất trong text justified: mọi dòng đều dài hết cột TRỪ dòng cuối.
     prev_text = prev.text.rstrip()
     if prev_text.endswith(_SENTENCE_END) and prev.bbox.width < SHORT_LAST_LINE_RATIO * column_width:
         return True, "short_terminal_line"
     return False, ""
+
+
+def is_list_item(text: str) -> bool:
+    """Dòng này mở một mục danh sách?
+
+    Công khai vì bộ dựng IR cần đúng định nghĩa này để gán ElementType.LIST_ITEM
+    — hai định nghĩa lệch nhau sẽ cho ra đoạn được gộp như danh sách nhưng lại
+    mang style của đoạn văn.
+    """
+    return bool(_LIST_MARKER.match(text))
+
+
+def _is_hanging_indent(
+    head: LineBlock, cur: LineBlock, *, line_height: float
+) -> bool:
+    """`cur` có phải dòng nối của một mục danh sách không?
+
+    Mục danh sách thụt NGƯỢC với đoạn văn: dòng đầu ra sát lề để chứa dấu đầu
+    dòng, các dòng sau thụt vào ngang với chỗ chữ bắt đầu.
+
+        • High-cost AI: Each AI request incurred a 0.18-point deduc-
+          tion.
+
+    Quy tắc "thụt lề = đoạn mới" đọc dòng thứ hai thành một đoạn riêng. Trên
+    corpus thử, mọi mục danh sách dài hơn một dòng đều bị cắt đôi — và từ bị
+    ngắt bằng gạch nối ở cuối dòng không còn cách nào nối lại, nên "deduction"
+    ra thành "deduc-" và "tion." nằm ở hai đoạn khác nhau.
+
+    Chốt bằng độ rộng của phần thụt: dấu đầu dòng hẹp, nên phần thụt của danh
+    sách nhỏ. Thụt sâu hơn là cấu trúc khác (trích dẫn thụt lề, khối mã), không
+    được gộp vào.
+    """
+    if not _LIST_MARKER.match(head.text):
+        return False
+    indent = cur.bbox.x0 - head.bbox.x0
+    return PARAGRAPH_INDENT_MIN < indent <= HANGING_INDENT_MAX_RATIO * line_height
 
 
 def merge_lines_into_paragraphs(
@@ -490,7 +540,9 @@ def merge_lines_into_paragraphs(
 
     paras: list[list[LineBlock]] = [[ordered[0]]]
     for prev, cur in zip(ordered, ordered[1:]):
-        new_para, _ = should_start_paragraph(prev, cur, column_width=column_width, line_height=lh)
+        new_para, _ = should_start_paragraph(
+            prev, cur, column_width=column_width, line_height=lh, head=paras[-1][0]
+        )
         if new_para:
             paras.append([cur])
         else:
