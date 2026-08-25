@@ -214,6 +214,8 @@ class IssueCode(StrEnum):
     EQUATION_NOT_RECOGNIZED = "equation_not_recognized"
     CAPTION_UNANCHORED = "caption_unanchored"
     ESCALATION_BUDGET_EXHAUSTED = "escalation_budget_exhausted"
+    PAGE_SIZE_INVALID = "page_size_invalid"
+    INSPECTION_ERROR = "inspection_error"
 
     # translation
     PLACEHOLDER_LOST = "placeholder_lost"
@@ -237,6 +239,14 @@ class IssueCode(StrEnum):
     ELEMENT_MISSING_IN_OUTPUT = "element_missing_in_output"
     ROUNDTRIP_MISMATCH = "roundtrip_mismatch"
     VISUAL_REGRESSION = "visual_regression"
+    VLM_RENDER_ERROR = "vlm_render_error"
+    VLM_REVIEW_ERROR = "vlm_review_error"
+    VLM_FONT_ISSUE = "vlm_font_issue"
+    VLM_BLANK_PAGE = "vlm_blank_page"
+    VLM_OVERFLOW = "vlm_overflow"
+    VLM_MISSING_TEXT = "vlm_missing_text"
+    VLM_COLLISION = "vlm_collision"
+    VLM_LAYOUT_BROKEN = "vlm_layout_broken"
 
 
 class AssetKind(StrEnum):
