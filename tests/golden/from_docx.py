@@ -134,16 +134,34 @@ def score_ir(ir: dict, labels: DocxLabels) -> dict:
     }
 
 
-def _ir_text(el: dict) -> str:
+def _inline_text(content) -> str:
     parts = []
-    for run in el.get("content", []) or []:
+    for run in content or []:
         kind = run.get("kind")
         if kind in ("text", "code", "link"):
             parts.append(run.get("text", ""))
         elif kind == "math":
-            parts.append(run.get("latex") or "")
+            parts.append(run.get("latex") or run.get("source_glyphs") or "")
         elif kind in ("citation", "cross_ref"):
             parts.append(run.get("raw", ""))
+    return "".join(parts)
+
+
+def _ir_text(el: dict) -> str:
+    """Toàn bộ chữ của một element, KỂ CẢ chữ không nằm trong `content`.
+
+    Bảng giữ chữ trong `cells` và công thức giữ trong `source_glyphs`/`latex`.
+    Chỉ đọc `content` sẽ bỏ sót cả hai — trên bài NIPS 2017, hai bảng chiếm gần
+    7% số từ, đủ để một phép đo độ đầy đủ báo mất chữ ở chỗ không hề mất.
+    """
+    parts = [_inline_text(el.get("content"))]
+
+    for cell in el.get("cells", []) or []:
+        parts.append(" " + _inline_text(cell.get("content")))
+
+    if el.get("type") == "equation":
+        parts.append(" " + (el.get("latex") or el.get("source_glyphs") or ""))
+
     return "".join(parts)
 
 
