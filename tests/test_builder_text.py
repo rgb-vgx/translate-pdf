@@ -23,6 +23,8 @@ from app.layout.reading_order import LineBlock  # noqa: E402
 from app.parsers.builder import (  # noqa: E402
     HEADING_TITLED_RE,
     looks_like_caption,
+    _has_adjacent_caption,
+    _mostly_inside_any,
     _relabel_subfigure_captions,
     _infer_heading_level,
     _join_lines,
@@ -291,6 +293,54 @@ def test_bare_form_needs_a_capital_after_the_number() -> None:
 def test_bare_caption_without_body_size_is_rejected() -> None:
     """Chưa biết cỡ thân bài thì không đoán — mẫu này một mình quá rộng."""
     assert not looks_like_caption("Figure 1 ReWorld follows camera intents", 8.97, 0.0)
+
+
+# --------------------------------------------------------------------------- #
+# "Bảng" thực ra là nhãn bên trong một hình
+# --------------------------------------------------------------------------- #
+
+
+def _b(x0, y0, x1, y1) -> BBox:
+    return BBox(x0=x0, y0=y0, x1=x1, y1=y1)
+
+
+def test_label_block_inside_a_figure_is_detected() -> None:
+    """Chú giải biểu đồ thẳng hàng như lưới, qua được mọi chốt hình học.
+
+    Vào bản Word nó thành một bảng vô nghĩa CHỒNG lên chính hình chứa nó.
+    """
+    assert _mostly_inside_any(_b(150, 150, 250, 200), [_b(100, 100, 400, 400)])
+
+
+def test_containment_not_iou() -> None:
+    """Khối nhãn nhỏ trong hình lớn có IoU rất thấp nhưng độ chứa bằng 1."""
+    small, big = _b(150, 150, 170, 170), _b(100, 100, 500, 500)
+    assert _mostly_inside_any(small, [big])
+
+
+def test_real_table_beside_a_figure_is_kept() -> None:
+    assert not _mostly_inside_any(_b(100, 500, 400, 600), [_b(100, 100, 400, 400)])
+
+
+def test_shaded_table_is_rescued_by_its_caption() -> None:
+    """Bảng có tô nền được vẽ bằng vector, nên bộ dò hình phủ lên đúng chỗ nó.
+
+    Chốt độ chứa một mình sẽ cắt nhầm. Caption là dấu hiệu NGỮ NGHĨA nên nó cắt
+    đúng chỗ hai trường hợp giống hệt nhau về hình học.
+    """
+    table = _b(108, 450, 500, 620)
+    caption = _b(108, 645, 505, 667)
+    assert _has_adjacent_caption(table, [caption])
+
+
+def test_caption_on_another_column_does_not_count() -> None:
+    table = _b(108, 450, 290, 620)
+    caption = _b(320, 645, 500, 667)
+    assert not _has_adjacent_caption(table, [caption])
+
+
+def test_caption_far_away_does_not_count() -> None:
+    assert not _has_adjacent_caption(_b(108, 100, 500, 200), [_b(108, 700, 500, 720)])
 
 
 if __name__ == "__main__":

@@ -979,6 +979,52 @@ def _regroup_reference_entries(elements: dict, pages: list) -> None:
                     pg.element_ids.remove(cont.id)
 
 
+TABLE_IN_FIGURE_MAX_OVERLAP = 0.50
+
+
+def _mostly_inside_any(box: BBox, others: list[BBox]) -> bool:
+    """`box` nằm phần lớn bên trong một trong các vùng kia?
+
+    Dùng để loại "bảng" thực ra là nhãn bên trong một hình: chú giải biểu đồ,
+    nhãn trục, khối chữ trong sơ đồ. Chúng nằm thẳng hàng theo lưới nên qua
+    được mọi chốt hình học, rồi vào bản Word thành một bảng vô nghĩa CHỒNG lên
+    chính hình đang chứa chúng.
+
+    Đo bằng ĐỘ CHỨA chứ không phải IoU: một khối nhãn nhỏ nằm gọn trong một
+    hình lớn có IoU rất thấp nhưng độ chứa bằng 1.
+
+    Một mình chốt này chưa đủ — xem _has_adjacent_caption().
+    """
+    if box.area <= 0:
+        return False
+    for other in others:
+        inter = box.intersection(other)
+        if inter is not None and inter.area / box.area >= TABLE_IN_FIGURE_MAX_OVERLAP:
+            return True
+    return False
+
+
+def _has_adjacent_caption(box: BBox, captions: list[BBox]) -> bool:
+    """Có caption "Table N" ngay trên hoặc ngay dưới vùng này không?
+
+    Cần chốt thứ hai vì độ chứa một mình cắt nhầm bảng thật: bảng có tô nền
+    hoặc kẻ khung được vẽ bằng vector, nên bộ dò hình vector phủ một "hình" lên
+    đúng chỗ bảng. Bảng 1 của Prime Agent (10x14, số liệu thật) nằm trọn trong
+    một hình như vậy.
+
+    Caption là dấu hiệu NGỮ NGHĨA, không phải hình học, nên nó cắt đúng chỗ hai
+    trường hợp nhìn giống hệt nhau về hình học: bảng thật luôn có "Table N";
+    nhãn trong sơ đồ thì không bao giờ.
+    """
+    for cap in captions:
+        if box.horizontal_overlap(cap) < 0.25:
+            continue
+        gap = min(abs(cap.y0 - box.y1), abs(box.y0 - cap.y1))
+        if gap <= CAPTION_MAX_GAP_PT:
+            return True
+    return False
+
+
 def _inside(inner: BBox, outer: BBox, tol: float = 2.0) -> bool:
     """inner nằm gọn trong outer (có dung sai)."""
     return (
@@ -1653,8 +1699,21 @@ def build_ir(
         # Bảng: dựng trước, rồi loại block bên trong khỏi luồng text.
         # Không loại thì nội dung ô vừa nằm trong TableElement vừa nằm trong
         # các paragraph rời — dịch hai lần và render đè lên nhau.
+        figure_boxes = [b.bbox for b in blocks if b.kind == "figure"]
+        caption_boxes = [
+            b.bbox
+            for b in blocks
+            if b.kind != "figure"
+            and looks_like_caption(b.text.strip(), b.font_size, body_font_size)
+            and (TABLE_CAPTION_RE.match(b.text.strip())
+                 or TABLE_CAPTION_BARE_RE.match(b.text.strip()))
+        ]
         page_tables: list[Element] = []
         for t_i, region in enumerate(table_regions.get(raw.page, [])):
+            if _mostly_inside_any(region.bbox, figure_boxes) and not _has_adjacent_caption(
+                region.bbox, caption_boxes
+            ):
+                continue
             tbl = build_table_element(
                 region, raw.blocks, page=raw.page,
                 element_id=f"p{raw.page}_tbl_{t_i}", reading_order=0,
