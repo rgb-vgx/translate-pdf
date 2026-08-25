@@ -1550,6 +1550,7 @@ def build_ir(
     marginal_ids = detect_marginalia(pages_for_marginal)
 
     table_regions = table_regions or {}
+    embedded_text: dict[str, list[str]] = {}
 
     # Từ vựng của chính tài liệu, dùng để phân biệt gạch nối ngắt dòng với gạch
     # nối của từ ghép thật. Xem app/parsers/spans.py::join_lines.
@@ -1586,7 +1587,14 @@ def build_ir(
                 continue
             page_tables.append(tbl)
             has_tables = True
-            blocks = [b for b in blocks if not _inside(b.bbox, tbl.bbox)]
+            # Chỉ loại block TEXT: nội dung của chúng đã nằm trong ô bảng nên
+            # giữ lại sẽ bị dịch và vẽ hai lần. Block ẢNH thì không — vùng
+            # "bảng" đôi khi bao trùm cả một lưới hình, và bỏ ảnh đi là mất
+            # nội dung thật (trên tài liệu ReWorld, 20 hình biến mất vì luật này).
+            blocks = [
+                b for b in blocks
+                if b.kind == "figure" or not _inside(b.bbox, tbl.bbox)
+            ]
 
         # Reading order
         order_result = order_page(blocks, page_w, page_h)
@@ -1623,6 +1631,8 @@ def build_ir(
                 has_figures = True
                 continue
 
+            in_fig = block.get("in_figure")
+
             is_marg = ob.id in marginal_ids
             elements, new_order = _block_to_elements(
                 block, raw.page, page_w, page_h, reading_order,
@@ -1633,6 +1643,10 @@ def build_ir(
                 page_center_x=page_cx,
             )
             for elem in elements:
+                if in_fig:
+                    # Chữ bên trong hình: giữ trong IR (P6) nhưng gắn vào hình,
+                    # không thả vào luồng đọc chính.
+                    embedded_text.setdefault(in_fig, []).append(elem.id)
                 page_elements.append(elem)
                 page_element_ids.append(elem.id)
                 all_elements[elem.id] = elem
@@ -1703,6 +1717,11 @@ def build_ir(
             has_figures=has_figures,
             scanned_page_ratio=0.0,
         )
+
+    # Gắn chữ nằm trong hình vào chính hình đó
+    for el in all_elements.values():
+        if el.type is ElementType.FIGURE and el.asset_id in embedded_text:
+            el.embedded_text_ids = embedded_text[el.asset_id]
 
     _refine_front_matter(all_elements)
     _anchor_captions(all_elements)

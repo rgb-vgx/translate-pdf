@@ -11,7 +11,7 @@ thay thế được đường PDF khi mục tiêu là giữ nguyên layout bản
 
 from __future__ import annotations
 
-from io import BytesIO
+import re
 from pathlib import Path
 
 from app.domain.ir.enums import ElementType
@@ -25,7 +25,8 @@ from app.domain.ir.inline import (
     InlineMath,
     InlineText,
 )
-from app.domain.ir.models import DocumentIR, Element, TableElement, TextElement
+from app.domain.ir.enums import IssueCode, Severity
+from app.domain.ir.models import DocumentIR, Element, Issue, TableElement, TextElement
 
 #: Element không đưa vào DOCX: Word tự quản lý header/footer và số trang, chèn
 #: chúng vào thân bài sẽ thành rác giữa văn bản.
@@ -51,6 +52,25 @@ _TYPE_STYLE: dict[ElementType, str] = {
 
 FOOTNOTES_HEADING = "Footnotes"
 
+#: Ký tự hợp lệ trong XML 1.0. PDF là untrusted input và thường mang theo ký tự
+#: điều khiển; lxml từ chối chúng và làm HỎNG TOÀN BỘ file xuất, không chỉ một
+#: đoạn. Lọc ở đúng ranh giới ghi ra ngoài.
+#: Dải ký tự hợp lệ của XML 1.0, dựng bằng chr() để không phải nhúng ký tự
+#: điều khiển thật vào mã nguồn.
+_XML_INVALID = re.compile(
+    "[^"
+    + chr(0x09) + chr(0x0A) + chr(0x0D)
+    + chr(0x20) + "-" + chr(0xD7FF)
+    + chr(0xE000) + "-" + chr(0xFFFD)
+    + chr(0x10000) + "-" + chr(0x10FFFF)
+    + "]"
+)
+
+
+def xml_safe(text: str) -> str:
+    """Bỏ ký tự XML không chấp nhận được. Giữ tab/xuống dòng."""
+    return _XML_INVALID.sub("", text) if text else text
+
 
 class DocxExporter:
     """Sinh DOCX từ DocumentIR (đã dịch hoặc chưa)."""
@@ -59,6 +79,7 @@ class DocxExporter:
 
     def __init__(self, *, include_equation_images: bool = True):
         self._include_equation_images = include_equation_images
+        self.issues: list[Issue] = []
 
     def export(self, ir: DocumentIR, output_path: str | Path) -> Path:
         try:
@@ -69,6 +90,7 @@ class DocxExporter:
                 "Cần python-docx để xuất DOCX: pip install python-docx"
             ) from e
 
+        self.issues = []
         doc = docx.Document()
         self._set_core_properties(doc, ir)
 
@@ -83,8 +105,17 @@ class DocxExporter:
         # có API cho việc đó. Ghi chú lại như một hướng nâng cấp.)
         footnotes: list[TextElement] = []
 
+        # Chữ đã được nung vào ảnh hình vector (nhãn trục, chú giải). Nó vẫn nằm
+        # trong IR để không mất nội dung, nhưng in lại vào Word thì vừa trùng
+        # vừa rời rạc.
+        in_figure = {
+            eid
+            for el in ir.elements.values()
+            for eid in (getattr(el, "embedded_text_ids", None) or [])
+        }
+
         for el in ir.in_reading_order():
-            if el.type in _SKIP_TYPES:
+            if el.type in _SKIP_TYPES or el.id in in_figure:
                 continue
             if el.type is ElementType.FOOTNOTE and isinstance(el, TextElement):
                 footnotes.append(el)
@@ -110,7 +141,7 @@ class DocxExporter:
 
     def _set_core_properties(self, doc, ir: DocumentIR) -> None:
         props = doc.core_properties
-        props.title = ir.meta.title or Path(ir.meta.source_filename).stem
+        props.title = xml_safe(ir.meta.title or Path(ir.meta.source_filename).stem)
         if ir.meta.authors:
             props.author = "; ".join(ir.meta.authors)
         props.comments = (
@@ -154,7 +185,7 @@ class DocxExporter:
         for item in content:
             match item:
                 case InlineText() | InlineLink():
-                    run = para.add_run(item.text)
+                    run = para.add_run(xml_safe(item.text))
                     st = getattr(item, "style", None)
                     if st is not None:
                         run.bold = bool(st.bold)
@@ -165,15 +196,15 @@ class DocxExporter:
                     # Không có OMML: viết lại LaTeX dưới dạng text nghiêng và
                     # KHÔNG dịch. Đây đúng chỗ Solid Converter làm hỏng — nó bẹp
                     # công thức ra text vỡ; giữ nguyên LaTeX ít nhất là ĐÚNG.
-                    run = para.add_run(item.latex or item.source_glyphs or "")
+                    run = para.add_run(xml_safe(item.latex or item.source_glyphs or ""))
                     run.italic = True
                 case InlineCode():
-                    run = para.add_run(item.text)
+                    run = para.add_run(xml_safe(item.text))
                     run.font.name = "Consolas"
                 case InlineCitation() | InlineCrossRef():
-                    para.add_run(item.raw)
+                    para.add_run(xml_safe(item.raw))
                 case InlineFootnoteMark():
-                    run = para.add_run(item.marker)
+                    run = para.add_run(xml_safe(item.marker))
                     run.font.superscript = True
                 case InlineLineBreak():
                     para.add_run().add_break()
@@ -211,25 +242,39 @@ class DocxExporter:
         latex = getattr(el, "latex", None) or getattr(el, "source_glyphs", None)
         if latex:
             para = doc.add_paragraph()
-            run = para.add_run(latex)
+            run = para.add_run(xml_safe(latex))
             run.italic = True
             if getattr(el, "number", None):
-                para.add_run(f"    ({el.number})")
+                para.add_run(xml_safe(f"    ({el.number})"))
             return
         if self._include_equation_images and getattr(el, "image_asset_id", None):
-            doc.add_paragraph(f"[công thức: {el.image_asset_id}]")
+            doc.add_paragraph(xml_safe(f"[công thức: {el.image_asset_id}]"))
 
     def _add_figure(self, doc, ir: DocumentIR, el) -> None:
         asset = ir.assets.get(getattr(el, "asset_id", "") or "")
-        placed = False
-        if asset and asset.uri and Path(asset.uri).is_file():
+        reason = ""
+        if not asset or not asset.uri:
+            reason = "không có asset"
+        elif not Path(asset.uri).is_file():
+            reason = f"thiếu file {asset.uri}"
+        else:
             try:
                 doc.add_picture(asset.uri)
-                placed = True
-            except Exception:  # noqa: BLE001 — ảnh hỏng không được làm chết cả file
-                placed = False
-        if not placed:
-            doc.add_paragraph(f"[hình: {getattr(el, 'asset_id', el.id)}]")
+                return
+            except Exception as e:  # noqa: BLE001 — ảnh hỏng không làm chết cả file
+                reason = f"{type(e).__name__}: {e}"
+
+        # Không nhúng được thì để lại chỗ trống CÓ TÊN và ghi Issue. Im lặng bỏ
+        # qua sẽ cho ra một bản Word thiếu hình mà không ai biết (P6).
+        doc.add_paragraph(xml_safe(f"[hình không nhúng được: {getattr(el, 'asset_id', el.id)}]"))
+        self.issues.append(
+            Issue(
+                code=IssueCode.FIGURE_NOT_EMBEDDED,
+                severity=Severity.WARNING,
+                element_id=el.id,
+                message=reason,
+            )
+        )
 
 
 def export_docx(ir: DocumentIR, output_path: str | Path) -> Path:

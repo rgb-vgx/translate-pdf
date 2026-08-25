@@ -178,3 +178,73 @@ def test_scorer_normalizes_section_numbering(tmp_path: Path) -> None:
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+# --------------------------------------------------------------------------- #
+# Làm sạch ký tự cho XML
+# --------------------------------------------------------------------------- #
+
+
+def test_control_characters_are_stripped() -> None:
+    """PDF là untrusted input và hay mang ký tự điều khiển. lxml từ chối chúng
+    và làm HỎNG TOÀN BỘ file xuất, không chỉ một đoạn."""
+    from app.rendering.docx.exporter import xml_safe
+
+    out = xml_safe("xin" + chr(0x0B) + "chào" + chr(0x00) + " thế giới")
+    assert chr(0x0B) not in out and chr(0x00) not in out
+    assert out == "xinchào thế giới"
+
+
+def test_tab_and_newline_survive() -> None:
+    from app.rendering.docx.exporter import xml_safe
+
+    assert xml_safe("a\tb\nc\rd") == "a\tb\nc\rd"
+
+
+def test_export_survives_control_characters(tmp_path: Path) -> None:
+    ir = make_ir()
+    ir.elements["p"].content = [InlineText(text="trước" + chr(0x07) + "sau")]
+    out = export_docx(ir, tmp_path / "ctrl.docx")
+    assert zipfile.is_zipfile(out)
+
+
+def test_missing_figure_is_reported_not_silent(tmp_path: Path) -> None:
+    """Hình không nhúng được phải thành Issue. Im lặng bỏ qua sẽ cho ra bản Word
+    thiếu hình mà không ai biết (P6)."""
+    from app.domain.ir.enums import IssueCode
+    from app.domain.ir.models import Asset, FigureElement
+    from app.rendering.docx import DocxExporter
+
+    ir = make_ir()
+    ir.elements["fig"] = FigureElement(
+        id="fig", page=0, bbox=BBox(x0=0, y0=200, x1=100, y1=300),
+        reading_order=50, asset_id="missing", source_ref=_src(),
+    )
+    ir.assets["missing"] = Asset(id="missing", kind="image", uri="khong/ton/tai.png")
+    ir.pages[0].element_ids.append("fig")
+
+    exporter = DocxExporter()
+    exporter.export(ir, tmp_path / "fig.docx")
+    assert any(i.code is IssueCode.FIGURE_NOT_EMBEDDED for i in exporter.issues)
+
+
+def test_text_inside_figures_is_kept_in_ir_but_not_printed(tmp_path: Path) -> None:
+    """Nhãn trục đã nung vào ảnh: giữ trong IR (P6) nhưng không in lại vào Word."""
+    from app.domain.ir.models import FigureElement
+
+    ir = make_ir()
+    ir.elements["label"] = TextElement(
+        id="label", type=ElementType.PARAGRAPH, page=0,
+        bbox=BBox(x0=10, y0=210, x1=60, y1=220), reading_order=51,
+        content=[InlineText(text="NHAN_TRUC_TRONG_HINH")], source_ref=_src(),
+    )
+    ir.elements["fig2"] = FigureElement(
+        id="fig2", page=0, bbox=BBox(x0=0, y0=200, x1=100, y1=300),
+        reading_order=52, asset_id=None, embedded_text_ids=["label"], source_ref=_src(),
+    )
+    ir.pages[0].element_ids += ["label", "fig2"]
+
+    root, _, ptext = _read(export_docx(ir, tmp_path / "emb.docx"))
+    body = "\n".join(ptext(p) for p in root.iter(f"{W}p"))
+    assert "NHAN_TRUC_TRONG_HINH" not in body
+    assert ir.elements["label"].text == "NHAN_TRUC_TRONG_HINH"

@@ -216,6 +216,8 @@ class IssueCode(StrEnum):
     ESCALATION_BUDGET_EXHAUSTED = "escalation_budget_exhausted"
     PAGE_SIZE_INVALID = "page_size_invalid"
     INSPECTION_ERROR = "inspection_error"
+    ASSET_WRITE_FAILED = "asset_write_failed"
+    FIGURE_NOT_EMBEDDED = "figure_not_embedded"
 
     # translation
     PLACEHOLDER_LOST = "placeholder_lost"

@@ -13,15 +13,17 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from io import BytesIO
 from pathlib import Path
 from typing import Sequence
 
 import pymupdf
 
-from app.domain.ir.enums import ParserTier
+from app.domain.ir.enums import IssueCode, ParserTier, Severity
 from app.domain.ir.geometry import BBox, Size
 from app.domain.ir.models import Asset, Issue
 from app.domain.document.text_quality import garbled_ratio, lexical_sanity
+from app.parsers.pdf.figures import find_vector_figures
 from app.domain.ports import ImageRef, NativeExtractor, PageSource, RawExtraction
 
 
@@ -37,6 +39,12 @@ SPAN_FLAG_ITALIC = 1 << 1
 SPAN_FLAG_SERIF = 1 << 2
 SPAN_FLAG_MONO = 1 << 3
 SPAN_FLAG_BOLD = 1 << 4
+
+IMAGE_JPEG_QUALITY = 92
+"""Chất lượng khi ghi lại ảnh JPEG. Đủ cao để không thấy khác biệt khi in."""
+
+VECTOR_FIGURE_SCALE = 2.0
+"""Hệ số phóng khi rasterize hình vector. 2x cho ảnh nét ở cỡ in thông thường."""
 
 
 @dataclass
@@ -99,6 +107,7 @@ class PyMuPDFExtractor:
         """
         self._detect_style = detect_style
         self._asset_dir = Path(asset_dir) if asset_dir else None
+        self.asset_issues: list[Issue] = []
         if self._asset_dir:
             self._asset_dir.mkdir(parents=True, exist_ok=True)
 
@@ -193,6 +202,11 @@ class PyMuPDFExtractor:
                     "asset_id": asset.id,
                 })
 
+        # Hình VECTOR: biểu đồ vẽ bằng đường/đa giác không xuất hiện trong
+        # get_text("dict") — nó chỉ trả block ảnh bitmap. Không có bước này thì
+        # hơn nửa số hình của tài liệu khoa học biến mất im lặng.
+        blocks, images = self._add_vector_figures(p, page, blocks, images)
+
         # Rotation
         rotation = p.rotation or 0
 
@@ -219,6 +233,132 @@ class PyMuPDFExtractor:
             garbled_ratio=garbled_ratio(page_text),
         )
 
+    def _add_vector_figures(self, page, page_no: int, blocks: list[dict],
+                            images: list[Asset]) -> tuple[list[dict], list[Asset]]:
+        """Rasterize hình vector, thêm vào blocks dưới dạng block ảnh.
+
+        Chữ NẰM TRONG vùng hình (nhãn trục, chú giải) được ĐÁNH DẤU chứ không bị
+        vứt: nó đã có sẵn trong ảnh nên không nên trôi nổi thành đoạn văn rời rạc
+        giữa bài, nhưng vứt khỏi IR là mất nội dung im lặng (P6). Builder gắn
+        chúng vào FigureElement.embedded_text_ids; bộ xuất DOCX bỏ qua chúng.
+        """
+        text_boxes = [tuple(b["bbox"]) for b in blocks if b.get("type") == "text"]
+        img_boxes = [
+            BBox(x0=b["bbox"][0], y0=b["bbox"][1], x1=b["bbox"][2], y1=b["bbox"][3])
+            for b in blocks
+            if b.get("type") == "image"
+        ]
+        figures = find_vector_figures(page, text_bboxes=text_boxes, exclude=img_boxes)
+        if not figures:
+            return blocks, images
+
+        kept: list[dict] = []
+        fig_ids: list[str | None] = [None] * len(figures)
+        for b in blocks:
+            bb = BBox(x0=b["bbox"][0], y0=b["bbox"][1], x1=b["bbox"][2], y1=b["bbox"][3])
+            if b.get("type") == "text":
+                for fi, f in enumerate(figures):
+                    if f.bbox.contains_ratio(bb) > 0.80:
+                        b = {**b, "in_figure": fi}
+                        break
+            kept.append(b)
+
+        for fi, fig in enumerate(figures):
+            asset_id = f"p{page_no}_vec_{len(images)}"
+            fig_ids[fi] = asset_id
+            uri = self._render_region(page, fig.bbox, asset_id)
+            if uri is None:
+                continue
+            images.append(
+                Asset(
+                    id=asset_id,
+                    kind="image",
+                    uri=uri,
+                    width=int(fig.bbox.width),
+                    height=int(fig.bbox.height),
+                )
+            )
+            kept.append({
+                "type": "image",
+                "bbox": [fig.bbox.x0, fig.bbox.y0, fig.bbox.x1, fig.bbox.y1],
+                "number": len(kept),
+                "asset_id": asset_id,
+                "vector": True,
+            })
+
+        # Đổi chỉ số hình sang asset_id để builder tra được
+        for b in kept:
+            if "in_figure" in b:
+                b["in_figure"] = fig_ids[b["in_figure"]]
+        return kept, images
+
+    def _render_region(self, page, bbox: BBox, asset_id: str) -> str | None:
+        if self._asset_dir is None:
+            return None
+        try:
+            pix = page.get_pixmap(
+                matrix=pymupdf.Matrix(VECTOR_FIGURE_SCALE, VECTOR_FIGURE_SCALE),
+                clip=pymupdf.Rect(bbox.x0, bbox.y0, bbox.x1, bbox.y1),
+            )
+            out = self._asset_dir / f"{asset_id}.png"
+            pix.save(str(out))
+            return str(out)
+        except Exception as e:  # noqa: BLE001
+            self._note_asset_failure(asset_id, e)
+            return None
+
+    #: Định dạng Word chấp nhận. Ảnh ngoài danh sách này phải chuyển đổi.
+    _WORD_SAFE_EXT = {"png", "jpeg", "jpg", "gif", "bmp", "tiff"}
+
+    def _save_normalized(self, data: bytes, ext: str, asset_id: str) -> str | None:
+        """Ghi bytes ảnh, chuẩn hoá header nếu cần.
+
+        PDF nhúng ảnh ở dạng thô của nó. Bytes đó hợp lệ nhưng có thể mang cấu
+        trúc mà trình đọc khác từ chối: trên tài liệu ReWorld, 43/45 ảnh JPEG bắt
+        đầu bằng SOI + COM (ff d8 ff fe) thay vì APP0/APP1, và bộ đọc header của
+        python-docx bỏ qua hết — bản Word ra mất 43 hình.
+
+        Nên nạp lại bằng Pillow rồi ghi ra dạng chuẩn. Giữ JPEG cho ảnh chụp
+        (không phình dung lượng), PNG cho phần còn lại (không mất mát).
+        """
+        assert self._asset_dir is not None
+        try:
+            from PIL import Image
+        except ImportError:
+            out = self._asset_dir / f"{asset_id}.{ext if ext in self._WORD_SAFE_EXT else 'png'}"
+            out.write_bytes(data)
+            return str(out)
+
+        try:
+            img = Image.open(BytesIO(data))
+            img.load()
+        except Exception as e:  # noqa: BLE001 — ảnh hỏng: giữ nguyên bytes gốc
+            self._note_asset_failure(asset_id, e)
+            out = self._asset_dir / f"{asset_id}.{ext}"
+            out.write_bytes(data)
+            return str(out)
+
+        keep_jpeg = ext in ("jpeg", "jpg") and img.mode in ("RGB", "L")
+        if keep_jpeg:
+            out = self._asset_dir / f"{asset_id}.jpeg"
+            img.save(out, format="JPEG", quality=IMAGE_JPEG_QUALITY)
+        else:
+            if img.mode not in ("RGB", "RGBA", "L", "P"):
+                img = img.convert("RGB")
+            out = self._asset_dir / f"{asset_id}.png"
+            img.save(out, format="PNG")
+        return str(out)
+
+    def _note_asset_failure(self, asset_id: str, exc: Exception) -> None:
+        self.asset_issues.append(
+            Issue(
+                code=IssueCode.ASSET_WRITE_FAILED,
+                severity=Severity.WARNING,
+                message=f"không ghi được {asset_id}: {type(exc).__name__}: {exc}",
+                detail={"asset_id": asset_id},
+            )
+        )
+
     def _write_image(self, doc, page, block: dict, asset_id: str) -> str | None:
         """Ghi bytes ảnh ra đĩa, trả về đường dẫn.
 
@@ -231,9 +371,7 @@ class PyMuPDFExtractor:
             data = block.get("image")
             ext = (block.get("ext") or "png").lower()
             if data:
-                out = self._asset_dir / f"{asset_id}.{ext}"
-                out.write_bytes(data)
-                return str(out)
+                return self._save_normalized(data, ext, asset_id)
 
             bbox = block.get("bbox")
             if not bbox:
@@ -243,7 +381,9 @@ class PyMuPDFExtractor:
             out = self._asset_dir / f"{asset_id}.png"
             pix.save(str(out))
             return str(out)
-        except Exception:  # noqa: BLE001 — ảnh hỏng không được làm chết cả trang
+        except Exception as e:  # noqa: BLE001 — ảnh hỏng không được làm chết cả trang
+            # Nhưng KHÔNG được im lặng: hình ghi hụt nghĩa là bản Word thiếu hình.
+            self._note_asset_failure(asset_id, e)
             return None
 
     # -- chất lượng font -------------------------------------------------- #

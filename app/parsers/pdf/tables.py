@@ -610,6 +610,11 @@ def build_table_element(
     if not cells:
         return None
 
+    # Cổng chất lượng: một vùng chỉ là BẢNG nếu nội dung xếp thành lưới thật.
+    ok, why = _looks_like_grid(cells, strict=region.source != "find_tables")
+    if not ok:
+        return None
+
     for c in cells:
         if c.row < header_rows:
             c.is_header = True
@@ -651,6 +656,62 @@ def build_table_element(
         ),
         issues=issues,
     )
+
+
+MIN_MULTI_CELL_ROW_RATIO = 0.50
+"""Tỉ lệ hàng phải có từ 2 ô trở lên. Văn xuôi thì gần như mọi hàng chỉ 1 ô."""
+
+MIN_COLUMN_ALIGN_RATIO = 0.50
+"""Tỉ lệ cột có mép trái thẳng hàng. Nhãn rải rác trong hình thì không thẳng."""
+
+COLUMN_ALIGN_TOLERANCE_PT = 4.0
+
+
+def _looks_like_grid(cells: list[TableCell], *, strict: bool) -> tuple[bool, str]:
+    """Nội dung này có thật sự là lưới bảng không?
+
+    Nhánh dự phòng theo đường kẻ ngang bắt nhầm rất nhiều: khung quanh phần tóm
+    tắt, đường phân cách chân trang, viền hình. Trên tài liệu ReWorld, nó biến cả
+    Abstract thành "bảng 16x2" và biến chú thích hình con thành "bảng 2x3".
+
+    Hai dấu hiệu, đều rẻ:
+      - hàng nhiều ô: bảng thật có nhiều hàng từ 2 ô trở lên; văn xuôi thì không
+      - cột thẳng hàng: ô cùng cột có mép trái gần trùng nhau; nhãn trong hình
+        thì mỗi cái một chỗ
+
+    `strict` cho vùng đến từ nhánh đường kẻ; vùng do find_tables đưa ra đã qua
+    một model nên chỉ cần điều kiện tối thiểu.
+    """
+    rows: dict[int, int] = {}
+    cols: dict[int, list[float]] = {}
+    for c in cells:
+        rows[c.row] = rows.get(c.row, 0) + 1
+        cols.setdefault(c.col, []).append(c.bbox.x0)
+
+    multi = sum(1 for n in rows.values() if n >= 2) / max(1, len(rows))
+    if multi <= 0.0:
+        return False, "khong co hang nao co 2 o"
+    if not strict:
+        return True, ""
+
+    if multi < MIN_MULTI_CELL_ROW_RATIO:
+        return False, f"multi_cell_row_ratio={multi:.2f}"
+
+    aligned = sum(
+        1 for xs in cols.values()
+        if len(xs) < 2 or _pstdev(xs) < COLUMN_ALIGN_TOLERANCE_PT
+    ) / max(1, len(cols))
+    if aligned < MIN_COLUMN_ALIGN_RATIO:
+        return False, f"column_align_ratio={aligned:.2f}"
+    return True, ""
+
+
+def _pstdev(xs: list[float]) -> float:
+    n = len(xs)
+    if n < 2:
+        return 0.0
+    mean = sum(xs) / n
+    return (sum((x - mean) ** 2 for x in xs) / n) ** 0.5
 
 
 def _detect_header_rows(cell_rows: list[list[list[dict]]]) -> int:
