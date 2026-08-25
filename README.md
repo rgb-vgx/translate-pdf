@@ -41,30 +41,53 @@
 | [app/layout/reading_order.py](app/layout/reading_order.py) | **Span-aware XY-cut** + column detect + gộp đoạn + nối đoạn qua cột | [tests/test_reading_order.py](tests/test_reading_order.py) |
 | [app/translation/placeholders.py](app/translation/placeholders.py) | **Placeholder registry**: protect → translate → verify → restore | [tests/test_placeholders.py](tests/test_placeholders.py) |
 | [app/rendering/fitting.py](app/rendering/fitting.py) | **Column-flow layout** + thang nới lỏng + chọn chiến lược render | [tests/test_fitting.py](tests/test_fitting.py) |
-| [app/rendering/fonts.py](app/rendering/fonts.py) | Thay font + kiểm tra glyph coverage tiếng Việt | — |
+| [app/rendering/fonts.py](app/rendering/fonts.py) | Thay font + kiểm tra glyph coverage tiếng Việt | [tests/test_fonts.py](tests/test_fonts.py) |
+| [app/parsers/pdf/](app/parsers/pdf/) | Extractor, dò bảng, dò hình vector | [tests/test_tables.py](tests/test_tables.py), [tests/test_vector_figures.py](tests/test_vector_figures.py) |
+| [app/parsers/builder.py](app/parsers/builder.py) | Dựng Document IR từ raw extraction | [tests/test_builder_text.py](tests/test_builder_text.py) |
+| [app/rendering/docx/](app/rendering/docx/) | IR → DOCX | [tests/test_docx_export.py](tests/test_docx_export.py) |
+| [app/workers/pdf2word.py](app/workers/pdf2word.py) | **PDF → Word**, không qua bước dịch | [tests/test_pdf2word.py](tests/test_pdf2word.py) |
 
 ```bash
 python -m venv .venv && .venv/Scripts/pip install -e ".[dev]"
-pytest                    # 72 test, ~0.5 s
-lint-imports              # 6 contract kiến trúc
+pytest                    # 224 test
+lint-imports              # 7 contract kiến trúc
 ```
 
 Các module còn lại trong `app/` là skeleton có docstring mô tả trách nhiệm,
 khớp với cấu trúc trong [docs/10 §5](docs/10-production.md#5-project-structure).
 
+## Hai đường ra, dùng chung khâu hiểu tài liệu
+
+```bash
+# PDF -> Word. KHÔNG dịch. Dòng chảy, sửa được trong Word.
+python -m app.cli tai-lieu.pdf --to docx -o tai-lieu.docx
+
+# PDF -> PDF đã dịch. Giữ nền trang, hình và vector của bản gốc.
+python -m app.cli tai-lieu.pdf -o tai-lieu-vi.pdf
+```
+
+Cả hai chạy chung extractor, chung bộ dò bảng/hình, chung bộ dựng IR — chỉ khác
+ở đuôi. Nhờ vậy **chất lượng file Word là thước đo trực tiếp cho chất lượng
+IR**: không có bước dịch nào chen vào, nên mọi khác biệt so với bản gốc đều là
+lỗi của khâu hiểu tài liệu chứ không phải của mô hình.
+
 ## Kiến trúc được cưỡng chế bằng CI
 
-Sáu nguyên tắc kiến trúc không nằm ở thiện chí của dev mà ở
+Các nguyên tắc kiến trúc không nằm ở thiện chí của dev mà ở
 `[tool.importlinter]` trong [pyproject.toml](pyproject.toml):
 
 ```
-Tầng: workers -> adapters -> domain                       KEPT
+Tầng: orchestrator -> adapters -> domain                  KEPT
 P1/P2/P3 — domain không được biết PDF, GPU, network, DB   KEPT
 P1 — Understanding không phụ thuộc Translation            KEPT
 P2 — Translation không biết PDF tồn tại                   KEPT
 P3 — Renderer chỉ nhận IR, không mở lại PDF gốc           KEPT
+DOCX exporter chỉ nhận IR, không chạm PDF                 KEPT
 Layout engine là hàm thuần — không chạm PDF               KEPT
 ```
+
+Trên Windows, `lint-imports` in ra tiếng Việt và có thể chết vì console dùng
+cp1252. Chạy `set PYTHONUTF8=1` trước, hoặc dùng terminal UTF-8.
 
 ## Quyết định kiến trúc (ADR ngắn)
 
