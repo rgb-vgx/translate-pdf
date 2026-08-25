@@ -7,17 +7,25 @@ mở PDF và nheo mắt nhìn. Xem docs/07-rendering.md §8.
 
 from __future__ import annotations
 
-from app.domain.ir.enums import NON_TRANSLATABLE_TYPES, ElementType
+from app.domain.ir.enums import ElementType, IssueCode, Severity
+from app.domain.ir.geometry import BBox
 from app.domain.ir.models import DocumentIR, Issue
 from app.domain.ports import LayoutEngine, LayoutPlan, RenderConfig
 from app.rendering.fitting import (
     DEFAULT_POLICY,
     ApproxMeasurer,
-    FlowItem,
     FitPolicy,
+    FlowItem,
     flow_columns,
     growth_estimate,
 )
+
+#: Header/footer/số trang: renderer vẽ lại tại vị trí gốc, không tham gia flow.
+_MARGINALIA_TYPES = frozenset({
+    ElementType.HEADER,
+    ElementType.FOOTER,
+    ElementType.PAGE_NUMBER,
+})
 
 
 class ColumnFlowLayoutEngine:
@@ -35,9 +43,6 @@ class ColumnFlowLayoutEngine:
 
     def plan(self, ir: DocumentIR, cfg: RenderConfig | None = None) -> LayoutPlan:
         """Tính toán layout cho toàn bộ tài liệu."""
-        from app.domain.ir.enums import IssueCode, Severity
-        from app.domain.ir.geometry import BBox
-
         issues: list[Issue] = []
         plan_pages: list[dict] = []
         all_ids: list[str] = []
@@ -54,10 +59,6 @@ class ColumnFlowLayoutEngine:
             # Convert elements to FlowItems
             flow_items: list[FlowItem] = []
             for elem in page_elements:
-                if elem.type in NON_TRANSLATABLE_TYPES:
-                    continue
-                if not getattr(elem, 'content', None):
-                    continue
                 item = self._element_to_flow_item(elem)
                 if item is not None:
                     flow_items.append(item)
@@ -131,42 +132,61 @@ class ColumnFlowLayoutEngine:
         )
 
     def _page_columns(self, page) -> list:
-        """Get column BBoxes for a page from bands data."""
-        from app.domain.ir.geometry import BBox
+        """Hình học cột để chảy nội dung — LẤY Ở MỨC TRANG, không phải mức band.
 
-        margin = 72
-        pw = page.size.width
-        ph = page.size.height
+        Cột của band chỉ rộng bằng đúng khối gốc: trên trang một cột, cut_bands
+        sinh ra một band cho mỗi đoạn, nên lấy cột từ band nghĩa là mỗi đoạn có
+        một "cột" riêng cao 12pt. Text không reflow được đi đâu cả và tràn ngay
+        sang đoạn kế tiếp — đúng thứ ADR-5 tồn tại để tránh.
 
-        if page.bands:
-            columns = []
-            for band in page.bands:
-                for col in band.columns:
-                    # col.bbox từ builder có y1=0; dùng band bbox để lấy chiều cao
-                    bb = col.bbox
-                    cy = band.bbox.y1 if band.bbox.y1 > 0 else ph - margin
-                    columns.append(BBox(
-                        x0=bb.x0,
-                        y0=band.bbox.y0 if band.bbox.y0 > 0 else margin,
-                        x1=bb.x1 if bb.x1 > 0 else pw - margin,
-                        y1=cy,
-                    ))
-            if columns:
-                return columns
+        page.columns do builder tính, kéo dài hết vùng text của trang.
+        """
+        if page.columns:
+            return [c.bbox for c in sorted(page.columns, key=lambda c: c.bbox.x0)]
 
-        # Fallback: single column A4
-        return [BBox(
-            x0=margin,
-            y0=margin,
-            x1=pw - margin,
-            y1=ph - margin,
-        )]
+        m = page.margins
+        pw, ph = page.size.width, page.size.height
+        if m is not None:
+            return [BBox(x0=m.left, y0=m.top, x1=pw - m.right, y1=ph - m.bottom)]
+        margin = 72.0
+        return [BBox(x0=margin, y0=margin, x1=pw - margin, y1=ph - margin)]
+
+    #: Element không mang text nhưng VẪN CHIẾM CHỖ trên trang. Bỏ chúng khỏi
+    #: flow là để text được xếp đè lên hình và công thức — lỗi hiển thị rõ ràng
+    #: nhất mà người dùng thấy ngay.
+    _OPAQUE_TYPES = frozenset({
+        ElementType.FIGURE,
+        ElementType.TABLE,
+        ElementType.EQUATION,
+    })
 
     def _element_to_flow_item(self, elem) -> FlowItem | None:
-        """Convert an IR element to a FlowItem for layout calculation."""
-        if not getattr(elem, 'content', None):
+        """Chuyển một element của IR thành FlowItem.
+
+        Ba nhóm:
+          - hình/bảng/công thức  -> khối đặc, chiều cao cố định bằng bbox gốc,
+                                    không ngắt dòng, không co chữ
+          - marginalia           -> bỏ qua: header/footer/số trang được renderer
+                                    vẽ lại tại vị trí cũ, không tham gia flow
+          - còn lại              -> khối text bình thường
+        """
+        if elem.type in self._OPAQUE_TYPES:
+            height = elem.bbox.height
+            if height <= 0:
+                return None
+            return FlowItem(
+                id=elem.id,
+                text="",
+                fixed_height=height,
+                unbreakable=True,
+                space_before=self._space_before(elem, default=8.0),
+            )
+
+        if elem.type in _MARGINALIA_TYPES:
             return None
 
+        if not getattr(elem, "content", None):
+            return None
         text = elem.text
         if not text.strip():
             return None
@@ -176,13 +196,6 @@ class ColumnFlowLayoutEngine:
             font_size = elem.style.size
 
         is_heading = elem.type is ElementType.HEADING
-
-        space_before = 0.0
-        if elem.layout_hints:
-            # space_ABOVE mới là khoảng cách đứng trước element này.
-            # Dùng space_below là lấy khoảng trống nằm SAU nó — lệch một nhịp.
-            space_before = elem.layout_hints.space_above or 0.0
-
         return FlowItem(
             id=elem.id,
             text=text,
@@ -190,8 +203,20 @@ class ColumnFlowLayoutEngine:
             font_size=font_size,
             is_heading=is_heading,
             keep_with_next=is_heading,
-            space_before=space_before if space_before > 0 else 6.0,
+            space_before=self._space_before(elem, default=6.0),
         )
+
+    @staticmethod
+    def _space_before(elem, *, default: float) -> float:
+        """Khoảng cách đứng TRƯỚC element.
+
+        Dùng space_above chứ không phải space_below: space_below là khoảng trống
+        nằm SAU khối, lấy nhầm sẽ làm mỗi đoạn thừa hưởng khoảng cách của đoạn
+        liền trước và cả cột lệch đi một nhịp.
+        """
+        if elem.layout_hints and elem.layout_hints.space_above:
+            return elem.layout_hints.space_above
+        return default
 
     def _choose_strategy(self, growth: float) -> str:
         if growth <= 1.02:

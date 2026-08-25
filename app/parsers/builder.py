@@ -68,7 +68,19 @@ TITLE_MAX_LINES = 3
 
 # Heading detection
 HEADING_NUMBERED_RE = re.compile(r"^\s*(?:\d+(?:\.\d+)*|[A-Z])\s*\.?$")
-"""Section numbers like '1', '1.1', 'A.' — optionally with or without trailing dot."""
+"""Số mục đứng MỘT MÌNH: '1', '1.1', 'A.'.
+
+Chỉ còn đúng khi PDF vẽ số và tiêu đề thành hai dòng riêng. Với text đã gộp
+fragment thì dùng HEADING_TITLED_RE."""
+
+HEADING_TITLED_RE = re.compile(r"^\s*(\d+(?:\.\d+)*|[A-Z](?:\.\d+)*)\.?\s+(\S.*)$")
+"""Số mục ĐI KÈM tiêu đề: '1 Introduction', '3.2 Attention', 'A.1 Proof'.
+
+Đây là dạng thật sau khi các fragment của một dòng được gộp lại. Bản trước dựa
+vào việc PyMuPDF cắt '1' và 'Introduction' thành hai fragment rồi khớp
+HEADING_NUMBERED_RE với fragment đầu — tức là dựa vào một ARTEFACT của trình
+trích xuất. Sửa chỗ gộp fragment làm mất luôn tín hiệu đó, nên nhận diện phải
+đứng trên chính nội dung."""
 HEADING_ROMAN_RE = re.compile(r"^\s*(?:I{1,3}|IV|V|VI{1,3}|IX|X{1,3})\.\s+")
 
 ABSTRACT_RE = re.compile(r"^\s*(A[bB][sS][tT][rR][aA][cC][tT])\s*")
@@ -235,6 +247,31 @@ def _classify_block_kind(
     return ElementType.PARAGRAPH, None, None
 
 
+HEADING_MAX_NUMERIC_TOKEN_RATIO = 0.30
+
+
+def _looks_like_section_title(title: str) -> bool:
+    """Phần sau số mục có giống tiêu đề mục không?
+
+    Cần chốt này vì hàng dữ liệu của bảng cũng khớp "số + khoảng trắng + chữ":
+
+        "1 512 512 5.29 24.94 128 128 5.00 25.5 ..."      <- hàng số liệu Bảng 3
+        "N dmodel dff h dk dv Pdrop train PPL BLEU"       <- hàng tiêu đề bảng
+
+    Hai dấu hiệu phân biệt, đều rẻ:
+      - tiêu đề mục viết hoa chữ đầu theo quy ước ("Introduction", "Attention")
+      - tiêu đề mục hầu như không có token thuần số
+    """
+    t = title.strip()
+    if not t or not t[0].isupper():
+        return False
+    tokens = t.split()
+    if not tokens:
+        return False
+    numeric = sum(1 for tok in tokens if re.fullmatch(r"[\d.,%+-]+", tok))
+    return numeric / len(tokens) <= HEADING_MAX_NUMERIC_TOKEN_RATIO
+
+
 def _infer_heading_level(text: str, font_size: float, body_font_size: float) -> int:
     """Suy ra heading level từ numbering pattern và font size.
 
@@ -243,11 +280,17 @@ def _infer_heading_level(text: str, font_size: float, body_font_size: float) -> 
     "1.1.1" -> level 3
     "A." -> level 1
     """
+    # Numbering là tín hiệu MẠNH NHẤT, ưu tiên hơn cỡ chữ: nhiều template LaTeX
+    # dùng cùng cỡ chữ cho \section và \subsection, chỉ khác đậm/nhạt.
     m = HEADING_NUMBERED_RE.match(text)
     if m:
         num_part = m.group(0).strip().rstrip(".")
-        levels = num_part.split(".")
-        return min(6, len(levels))
+        return min(6, len(num_part.split(".")))
+
+    m = HEADING_TITLED_RE.match(text)
+    if m:
+        num_part = m.group(1).strip().rstrip(".")
+        return min(6, len(num_part.split(".")))
 
     # Fallback: font size ratio
     if body_font_size > 0:
@@ -409,10 +452,20 @@ def _classify_block_text_type(
     if FIGURE_CAPTION_RE.match(text_stripped) or TABLE_CAPTION_RE.match(text_stripped):
         return ElementType.CAPTION, None
 
-    # --- Heading (numbered prefix on first line) ---
+    # --- Heading: số mục ở đầu, có hoặc không kèm tiêu đề trên cùng dòng ---
     first_line_stripped = first_line_text.strip()
-    if HEADING_NUMBERED_RE.match(first_line_stripped) or HEADING_ROMAN_RE.match(first_line_stripped):
-        level = _infer_heading_level(first_line_stripped, max_fs, body_font_size)
+    is_short = len(text_stripped) < 120
+    numbered_titled = HEADING_TITLED_RE.match(text_stripped)
+    if (
+        HEADING_NUMBERED_RE.match(first_line_stripped)
+        or HEADING_ROMAN_RE.match(first_line_stripped)
+        # "1 Introduction" / "3.2 Attention": chỉ tính là heading khi ngắn và
+        # chữ không nhỏ hơn body — nếu không thì mọi mục danh sách đánh số và
+        # mọi câu mở đầu bằng số đều thành heading.
+        or (numbered_titled and is_short and max_fs >= body_font_size * 0.98
+            and _looks_like_section_title(numbered_titled.group(2)))
+    ):
+        level = _infer_heading_level(text_stripped, max_fs, body_font_size)
         return ElementType.HEADING, level
 
     # --- Heading (bold + font size larger, or just larger font with short text) ---
@@ -435,6 +488,248 @@ def _classify_block_text_type(
         return ElementType.EQUATION, None
 
     return ElementType.PARAGRAPH, None
+
+
+BASELINE_TOLERANCE_RATIO = 0.25
+"""Hai fragment lệch baseline dưới ngưỡng này (tính theo cỡ chữ) là CÙNG một dòng."""
+
+BASELINE_TOLERANCE_MAX_PT = 2.5
+"""Trần tuyệt đối. Fragment cùng dòng lệch dưới 1pt (làm tròn toạ độ); dòng khác
+nhau cách nhau ~1.2 lần cỡ chữ. Trần này giữ khoảng an toàn cho cả hai phía kể
+cả khi tài liệu đặt leading rất chặt."""
+
+
+def _baseline_tolerance(font_size: float) -> float:
+    return max(0.8, min(BASELINE_TOLERANCE_MAX_PT, BASELINE_TOLERANCE_RATIO * font_size))
+
+
+def _merge_line_fragments(
+    lines: list[LineBlock], line_spans: dict[str, list[dict]]
+) -> tuple[list[LineBlock], dict[str, list[dict]]]:
+    """Gộp các fragment của cùng một dòng nhìn thấy thành một LineBlock.
+
+    Với text CĂN ĐỀU, PyMuPDF cắt một dòng thành nhiều "line" tại các khoảng
+    giãn từ lớn. Ví dụ thật từ mục tham khảo (bài NIPS 2017):
+
+        line0  y=345.8  x=113.0  "[9] Alex Graves."
+        line1  y=345.8  x=198.0  "Generating sequences with recurrent neural networks."
+        line2  y=345.7  x=443.2  "arXiv preprint"
+        line3  y=356.6  x=129.6  "arXiv:1308.0850, 2013."
+
+    Ba fragment đầu là MỘT dòng. Nếu để nguyên:
+
+      - sort theo (round(y0,1), x0) đưa line2 lên TRƯỚC line0, vì 345.7 < 345.8.
+        Chênh một phần mười point đảo ngược thứ tự đọc.
+      - should_start_paragraph() thấy x0 nhảy 113 -> 198 và tưởng là thụt đầu
+        dòng, nên cắt thành đoạn mới giữa chừng một câu.
+
+    Kết quả quan sát được: "[9] Alex Graves..." biến thành
+    "arXiv preprint[9] Alex Graves." và mục [9] biến mất khỏi danh sách tham
+    khảo — mất nội dung IM LẶNG, đúng thứ nguyên tắc P6 cấm.
+
+    Gộp ở đây thay vì sửa ngưỡng sort, vì đây là bản chất dữ liệu: chúng vốn là
+    một dòng, và mọi tầng phía sau đều nên thấy nó là một dòng.
+    """
+    if len(lines) < 2:
+        return lines, line_spans
+
+    # Cluster theo baseline TRƯỚC, sắp theo x SAU.
+    # Không được sort theo (y0, x0) rồi cluster: fragment cuối dòng thường lệch
+    # baseline vài phần mười point, đủ để nó nhảy lên trước fragment đầu dòng và
+    # thứ tự đọc bị đảo ngay từ bước sắp xếp.
+    remaining = sorted(lines, key=lambda l: l.bbox.y0)
+    groups: list[list[LineBlock]] = [[remaining[0]]]
+    for ln in remaining[1:]:
+        ref = groups[-1][0]
+        tol = _baseline_tolerance(max(ref.font_size, ln.font_size))
+        if abs(ln.bbox.y0 - ref.bbox.y0) <= tol:
+            groups[-1].append(ln)
+        else:
+            groups.append([ln])
+
+    merged: list[LineBlock] = []
+    merged_spans: dict[str, list[dict]] = {}
+    for group in groups:
+        group.sort(key=lambda l: l.bbox.x0)
+        head = group[0]
+        if len(group) == 1:
+            merged.append(head)
+            merged_spans[head.id] = line_spans.get(head.id, [])
+            continue
+
+        # Nối span của các fragment, CHÈN dấu cách ở chỗ vốn là khoảng giãn từ.
+        # Thiếu bước này thì "1" + "Introduction" dính thành "1Introduction":
+        # regex đánh số mục cần khoảng trắng, không khớp thì heading tụt xuống
+        # đoán theo cỡ chữ và mất đúng cấp.
+        spans: list[dict] = []
+        parts: list[str] = []
+        prev_x1: float | None = None
+        for frag in group:
+            frag_spans = line_spans.get(frag.id, [])
+            needs_gap = (
+                spans
+                and frag_spans
+                and not spans[-1].get("text", "").endswith((" ", " "))
+                and not frag_spans[0].get("text", "").startswith((" ", " "))
+            )
+            if needs_gap:
+                # bbox của span khoảng trắng chỉ là chỗ giữ chỗ; sắp lại cho hợp
+                # lệ vì fragment có thể chồng lấn ngang đôi chút.
+                gx0 = min(prev_x1, frag.bbox.x0) if prev_x1 is not None else frag.bbox.x0
+                gx1 = max(prev_x1, frag.bbox.x0) if prev_x1 is not None else frag.bbox.x0
+                spans.append({
+                    "text": " ",
+                    "bbox": [gx0, frag.bbox.y0, gx1, frag.bbox.y1],
+                    "font": frag_spans[0].get("font", ""),
+                    "size": frag_spans[0].get("size", frag.font_size),
+                    "flags": 0, "color": 0,
+                    "bold": False, "italic": False, "mono": False,
+                })
+            spans.extend(frag_spans)
+            prev_x1 = frag.bbox.x1
+            parts.append(frag.text.strip())
+        merged.append(
+            LineBlock(
+                id=head.id,
+                bbox=BBox.hull([f.bbox for f in group]),
+                text=" ".join(p for p in parts if p),
+                font_size=max(f.font_size for f in group),
+                font_family=head.font_family,
+            )
+        )
+        merged_spans[head.id] = spans
+    return merged, merged_spans
+
+
+#: Mở đầu một mục tham khảo: "[12]", "12.", "(12)".
+_REF_ITEM_START = re.compile(r"^\s*(?:\[\s*\d{1,3}\s*\]|\(\s*\d{1,3}\s*\)|\d{1,3}\.\s)")
+
+#: Tiêu đề mục tham khảo, đứng một mình trên dòng.
+_REF_HEADING = re.compile(
+    r"^\s*(references?|bibliography|works\s+cited|tài\s+liệu\s+tham\s+khảo)\s*$", re.I
+)
+
+#: Tiêu đề đánh dấu KẾT THÚC mục tham khảo.
+_AFTER_REF_HEADING = re.compile(r"^\s*(appendix|phụ\s+lục|supplementary)\b", re.I)
+
+
+def _regroup_reference_entries(elements: dict, pages: list) -> None:
+    """Gom lại mục tham khảo: một entry = một tài liệu được trích dẫn.
+
+    Ba lỗi được sửa cùng lúc, đều lộ ra khi chạy trên paper thật:
+
+      1. Tiêu đề "References" bị gán REFERENCE_ENTRY. Nó là HEADING — nhầm chỗ
+         này làm cây logical không tìm được mốc bắt đầu phần tham khảo.
+      2. Các mục thật lại mang type PARAGRAPH, nên chính sách "không dịch
+         references" không áp được vào đâu cả.
+      3. Mỗi mục vỡ thành nhiều block vì dòng nối tiếp bị thụt lề khác dòng đầu,
+         và reading_order coi đó là đoạn mới:
+             "[1] Jimmy Lei Ba, ... Layer normalization."
+             "arXiv:1607.06450, 2016."
+         Dịch riêng hai mảnh đó cho ra hai câu vô nghĩa.
+
+    Sửa tại chỗ trên `elements` và `pages` (mutate), giữ nguyên bất biến I3:
+    reading_order vẫn duy nhất và tăng dần.
+    """
+    ordered = sorted(elements.values(), key=lambda e: e.reading_order)
+
+    # 1. Tìm tiêu đề phần tham khảo
+    heading_idx = None
+    for i, el in enumerate(ordered):
+        if el.type in (ElementType.REFERENCE_ENTRY, ElementType.HEADING,
+                       ElementType.PARAGRAPH) and _REF_HEADING.match(el.text.strip()):
+            heading_idx = i
+            break
+    if heading_idx is None:
+        return
+
+    heading = ordered[heading_idx]
+    if heading.type is not ElementType.HEADING:
+        heading.type = ElementType.HEADING
+        heading.level = 1
+
+    # 2. Thu thập các block thuộc phần tham khảo
+    tail: list = []
+    for el in ordered[heading_idx + 1:]:
+        if el.type is ElementType.HEADING and _AFTER_REF_HEADING.match(el.text.strip()):
+            break
+        if el.type in (ElementType.PARAGRAPH, ElementType.REFERENCE_ENTRY):
+            tail.append(el)
+        elif el.type in (ElementType.HEADER, ElementType.FOOTER, ElementType.PAGE_NUMBER):
+            continue  # marginalia xen giữa không cắt mạch mục tham khảo
+        else:
+            break
+    if not tail:
+        return
+
+    # 3. Gom: block bắt đầu bằng "[N]" mở mục mới, còn lại nối vào mục hiện tại
+    groups: list[list] = []
+    for el in tail:
+        if _REF_ITEM_START.match(el.text) or not groups:
+            groups.append([el])
+        else:
+            groups[-1].append(el)
+
+    # 4. Gộp từng nhóm thành một REFERENCE_ENTRY
+    for group in groups:
+        head = group[0]
+        head.type = ElementType.REFERENCE_ENTRY
+        head.level = None
+        if len(group) == 1:
+            continue
+
+        merged_content = list(head.content)
+        for cont in group[1:]:
+            if merged_content and cont.content:
+                merged_content.append(InlineText(text=" "))
+            merged_content.extend(cont.content)
+        head.content = merged_content
+        head.bbox = BBox.hull([head.bbox] + [c.bbox for c in group[1:]])
+
+        for cont in group[1:]:
+            elements.pop(cont.id, None)
+            for pg in pages:
+                if cont.id in pg.element_ids:
+                    pg.element_ids.remove(cont.id)
+
+
+def _page_level_columns(order_result, page_w: float, page_h: float) -> list:
+    """Hình học cột ở mức TRANG — khác với cột trong từng band.
+
+    Vì sao cần riêng: trên trang một cột, MỌI khối body đều rộng gần hết vùng
+    text, nên cut_bands coi từng khối là một ranh giới band. Kết quả là 7–13
+    band mỗi trang, mỗi band đúng một khối.
+
+    Nếu layout engine lấy cột từ band, nó nhận về N "cột" bé xíu, mỗi cột đúng
+    bằng hộp gốc của một đoạn. Text khi đó chỉ reflow được trong đúng hộp cũ và
+    tràn ngay sang "cột" kế tiếp — đúng thứ ADR-5 tồn tại để tránh.
+
+    Cột ở mức trang lấy cấu trúc ngang của band có nhiều khối nhất (band body),
+    rồi kéo dài theo chiều dọc hết vùng text của trang.
+    """
+    from app.domain.ir.geometry import BBox as IRBBox, Column as IRColumn
+
+    bands = [b for b in order_result.bands if b.blocks]
+    if not bands:
+        return []
+
+    top = min(b.bbox.y0 for b in bands)
+    bottom = max(b.bbox.y1 for b in bands)
+    if bottom - top < 1.0:
+        return []
+
+    # Band "body" = band nhiều khối nhất; nó mang cấu trúc cột thật của trang.
+    body = max(bands, key=lambda b: len(b.blocks))
+    spans = [(c.x0, c.x1) for c in body.columns] or [
+        (min(b.bbox.x0 for b in bands), max(b.bbox.x1 for b in bands))
+    ]
+    spans.sort()
+
+    return [
+        IRColumn(index=i, bbox=IRBBox(x0=x0, y0=top, x1=x1, y1=bottom))
+        for i, (x0, x1) in enumerate(spans)
+        if x1 - x0 > 1.0
+    ]
 
 
 def _estimate_body_font_size(raw_pages: list[RawExtraction]) -> float:
@@ -604,20 +899,27 @@ def _block_to_elements(
     bbox_data = block["bbox"]
     block_bbox = BBox(x0=bbox_data[0], y0=bbox_data[1], x1=bbox_data[2], y1=bbox_data[3])
 
-    # Gom spans thành lines
+    # Gom spans thành lines.
+    # id phải chứa cả số block: chỉ dùng chỉ số dòng trong block thì mọi block
+    # trên cùng trang đều có "p9_l0", và mọi tra cứu theo id sẽ lấy nhầm dòng.
+    block_no = block.get("number", 0)
     lines: list[LineBlock] = []
+    line_spans: dict[str, list[dict]] = {}
     for li, line in enumerate(block.get("lines", [])):
         lb = line["bbox"]
-        text = "".join(s.get("text", "") for s in line.get("spans", []))
-        font_size = max((s.get("size", 10.0) for s in line.get("spans", [])), default=10.0)
+        spans = line.get("spans", [])
+        line_id = f"p{page}_b{block_no}_l{li}"
+        line_spans[line_id] = spans
         lines.append(
             LineBlock(
-                id=f"p{page}_l{li}",
+                id=line_id,
                 bbox=BBox(x0=lb[0], y0=lb[1], x1=lb[2], y1=lb[3]),
-                text=text,
-                font_size=font_size,
+                text=_spans_text(spans),
+                font_size=max((s.get("size", 10.0) for s in spans), default=10.0),
             )
         )
+
+    lines, line_spans = _merge_line_fragments(lines, line_spans)
 
     if not lines:
         return [], order
@@ -634,7 +936,7 @@ def _block_to_elements(
     italic_flags = [s.get("italic", False) for s in all_spans]
     mono_flags = [s.get("mono", False) for s in all_spans]
     first_line_text = lines[0].text if lines else ""
-    all_text = "".join(s.get("text", "") for s in all_spans)
+    all_text = _spans_text(all_spans)
 
     # Classify block type
     block_type, heading_level = _classify_block_text_type(
@@ -743,23 +1045,30 @@ def _block_to_elements(
         content: list[Inline] = []
         line_boxes: list[LineBox] = []
 
-        for line in para:
-            span_found = False
-            for orig_line in block.get("lines", []):
-                olb = orig_line["bbox"]
-                if abs(olb[0] - line.bbox.x0) < 0.5 and abs(olb[1] - line.bbox.y0) < 0.5:
-                    for span in orig_line.get("spans", []):
-                        sb = span["bbox"]
-                        text = span.get("text", "")
-                        style = _pymupdf_flags_to_textstyle(span)
-                        content.append(InlineText(
-                            text=text, style=style,
-                            bbox=BBox(x0=sb[0], y0=sb[1], x1=sb[2], y1=sb[3]),
-                        ))
-                    span_found = True
-                    break
+        for line_idx, line in enumerate(para):
+            if line_idx:
+                # Nối dòng: PDF không lưu ký tự xuống dòng, nên nối thô cho ra
+                # "or" + "convolutional" = "orconvolutional". Với từ bị ngắt bằng
+                # gạch nối cuối dòng thì phải ghép LẠI thành một từ — TeX ngắt
+                # rất nhiều, để nguyên sẽ có "Convolu- tional" trong bản dịch.
+                _join_lines(content, line.text)
 
-            if not span_found:
+            # Tra span theo DANH TÍNH của dòng, không phải theo toạ độ.
+            #
+            # Bản cũ dò `block["lines"]` tìm dòng có bbox lệch < 0.5pt rồi lấy
+            # span của dòng đó. Text căn đều có nhiều dòng cùng x0/y0 gần nhau
+            # (PyMuPDF cắt một dòng nhìn thấy thành nhiều "line" ở các khoảng
+            # giãn từ lớn), nên dòng này lấy nhầm span của dòng kia — và một
+            # dòng khác không bao giờ được dùng.
+            #
+            # Hậu quả quan sát được trên mục tham khảo:
+            #     "[9] Alex Graves..."  ->  "arXiv preprint[9] Alex Graves."
+            # Mục [9] mất hẳn khỏi danh sách tham khảo vì marker không còn ở
+            # đầu chuỗi. Nội dung bị xáo trộn IM LẶNG, không có cảnh báo nào.
+            spans = line_spans.get(line.id)
+            if spans:
+                content.extend(_spans_to_inline_content(spans))
+            else:
                 content.append(InlineText(text=line.text))
 
             line_boxes.append(LineBox(bbox=line.bbox, baseline_y=line.bbox.y1))
@@ -786,17 +1095,102 @@ def _block_to_elements(
     return elements, order
 
 
+SPAN_GAP_SPACE_RATIO = 0.20
+"""Khoảng hở ngang giữa hai span vượt tỉ lệ này của cỡ chữ = có dấu cách."""
+
+
+def _needs_space_between(prev_text: str, prev_x1: float, text: str, x0: float,
+                         size: float) -> bool:
+    if not prev_text or not text:
+        return False
+    if prev_text.endswith((" ", " ")) or text.startswith((" ", " ")):
+        return False
+    return (x0 - prev_x1) > SPAN_GAP_SPACE_RATIO * max(size, 1.0)
+
+
+_SOFT_HYPHENS = ("-", "‐", "­")
+
+
+def _join_lines(content: list[Inline], next_line_text: str) -> None:
+    """Nối dòng kế tiếp vào `content` (mutate) với dấu phân cách đúng.
+
+    Hai trường hợp:
+      - dòng trước kết thúc bằng gạch nối và dòng sau bắt đầu bằng chữ thường
+        -> đó là một từ bị ngắt: BỎ gạch nối, nối liền, không thêm dấu cách.
+      - còn lại -> chèn một dấu cách.
+
+    TeX hyphenate rất mạnh (8–20% số dòng, xem docs/01 §6), nên bỏ qua bước này
+    sẽ rải "Convolu- tional" khắp bản dịch và làm hỏng cả thuật ngữ.
+    """
+    last_text = next(
+        (r for r in reversed(content) if isinstance(r, InlineText) and r.text), None
+    )
+    if last_text is None:
+        return
+
+    stripped = last_text.text.rstrip()
+    nxt = next_line_text.lstrip()
+    if stripped.endswith(_SOFT_HYPHENS) and len(stripped) > 1 and nxt[:1].islower():
+        last_text.text = stripped[:-1]
+        return
+
+    if not last_text.text.endswith((" ", " ")):
+        content.append(InlineText(text=" "))
+
+
+def _spans_text(spans: list[dict]) -> str:
+    """Nối text của span, khôi phục dấu cách bị mất giữa các lệnh vẽ chữ.
+
+    Phải dùng CHUNG một quy tắc với _spans_to_inline_content, nếu không phần
+    phân loại (đọc chuỗi này) và phần nội dung (đọc inline) sẽ bất đồng: heading
+    "1 Introduction" bị phân loại theo chuỗi "1Introduction" và trượt regex đánh
+    số mục.
+    """
+    out: list[str] = []
+    prev_x1: float | None = None
+    prev_text = ""
+    for s in spans:
+        sb = s.get("bbox") or [0.0, 0.0, 0.0, 0.0]
+        text = s.get("text", "")
+        if prev_x1 is not None and _needs_space_between(
+            prev_text, prev_x1, text, sb[0], float(s.get("size", 10.0) or 10.0)
+        ):
+            out.append(" ")
+        out.append(text)
+        prev_x1, prev_text = sb[2], text
+    return "".join(out)
+
+
 def _spans_to_inline_content(spans: list[dict]) -> list[Inline]:
-    """Chuyển list PyMuPDF spans thành list[Inline]."""
+    """Chuyển list PyMuPDF spans thành list[Inline], khôi phục dấu cách bị mất.
+
+    PDF không lưu "từ" — nó lưu lệnh vẽ chữ tại toạ độ. Một tiêu đề mục thường
+    được vẽ thành hai lệnh riêng cho số và cho chữ, KHÔNG có ký tự space nào ở
+    giữa; khoảng cách là do toạ độ. Nối span thô sẽ cho "1Introduction".
+
+    Hậu quả không chỉ là xấu: regex đánh số mục cần khoảng trắng, không khớp thì
+    heading tụt xuống đoán theo cỡ chữ và mất đúng cấp trong cây logical.
+    """
     content: list[Inline] = []
+    prev_x1: float | None = None
+    prev_text = ""
+
     for span in spans:
-        style = _pymupdf_flags_to_textstyle(span)
         sb = span["bbox"]
+        text = span.get("text", "")
+        size = float(span.get("size", 10.0) or 10.0)
+
+        if prev_x1 is not None and _needs_space_between(
+            prev_text, prev_x1, text, sb[0], size
+        ):
+            content.append(InlineText(text=" "))
+
         content.append(InlineText(
-            text=span.get("text", ""),
-            style=style,
+            text=text,
+            style=_pymupdf_flags_to_textstyle(span),
             bbox=BBox(x0=sb[0], y0=sb[1], x1=sb[2], y1=sb[3]),
         ))
+        prev_x1, prev_text = sb[2], text
     return content
 
 
@@ -934,6 +1328,7 @@ def build_ir(
             margins=Margins(left=min(72, page_w * 0.15), right=min(72, page_w * 0.15),
                             top=min(72, page_h * 0.10), bottom=min(72, page_h * 0.10)),
             bands=bands_for_page,
+            columns=_page_level_columns(order_result, page_w, page_h),
             element_ids=page_element_ids,
             reading_order_confidence=order_result.confidence,
         )
@@ -957,6 +1352,10 @@ def build_ir(
             has_figures=has_figures,
             scanned_page_ratio=0.0,
         )
+
+    # Gộp mục tham khảo trước khi dựng cây logical: cây cần biết đâu là
+    # REFERENCES, và việc đó chỉ đúng sau khi các mục đã được nhận diện.
+    _regroup_reference_entries(all_elements, all_pages)
 
     # Build logical tree
     logical_root = _build_logical_tree(all_elements, all_pages)
