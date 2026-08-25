@@ -81,9 +81,14 @@ class PipelineState:
     previous_findings: list[dict] = field(default_factory=list)
     previous_images: dict[int, str] = field(default_factory=dict)  # page → path ảnh pre-fix (differential)
 
-    @property
-    def skip_translation(self) -> bool:
-        return False
+    skip_translation: bool = False
+    """Chỉ extract + dựng IR, không dịch và không render.
+
+    Trước đây đây là một @property trả về hằng số False, nên cờ --skip-translation
+    truyền vào bị nuốt im lặng. Chỉ có run_pipeline() ở tầng worker là còn tôn
+    trọng nó, còn agent loop thì không — hai đường đi cùng một cờ cho hai hành vi
+    khác nhau.
+    """
 
     @property
     def source_lang(self) -> str:
@@ -560,7 +565,6 @@ class AgentLoopPipeline:
                 base_url=cfg.vlm.base_url,
                 api_key=cfg.vlm.api_key,
                 model=cfg.vlm.model,
-                proxy=None,
                 timeout=60,
             )
 

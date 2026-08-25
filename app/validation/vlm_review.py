@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import base64
+import tempfile
 from pathlib import Path
 from typing import Sequence
 
@@ -161,7 +162,9 @@ class VlmReviewer:
 
         all_findings: list[dict] = []
         issues: list[Issue] = []
-        tmp_dir = Path("/tmp/vlm_review")
+        # tempfile.gettempdir() thay vì "/tmp": trên Windows đường dẫn đó
+        # thành "	mplm_review" trên ổ hiện tại và mkdir thất bại.
+        tmp_dir = Path(tempfile.gettempdir()) / "vlm_review"
         tmp_dir.mkdir(exist_ok=True)
 
         for pno in pages:

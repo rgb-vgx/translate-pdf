@@ -23,11 +23,27 @@ from app.domain.ir.models import Issue
 _SUBSET_PREFIX = re.compile(r"^[A-Z]{6}\+")
 
 
+#: Hậu tố kiểu dáng, gồm cả dạng rút gọn 4 ký tự của font URW/PostScript
+#: ("NimbusRomNo9L-Regu", "-Medi", "-Ital"). Thiếu các dạng rút gọn này thì
+#: SUBSTITUTION_TABLE tra trượt và entry tương ứng thành code chết.
+_STYLE_SUFFIX = re.compile(
+    r"[-_,](Regular|Regu|Roman|Book|Medium|Medi|Italic|Ital|Oblique|Obli|"
+    r"Bold|Bd|Light|Ligh|Semibold|Demi)$",
+    re.I,
+)
+
+
 def normalize_font_name(raw: str | None) -> str:
+    """Bỏ prefix subset và hậu tố kiểu dáng: 'CTAILX+NimbusRomNo9L-Regu' -> 'NimbusRomNo9L'."""
     if not raw:
         return ""
     name = _SUBSET_PREFIX.sub("", raw)
-    name = re.sub(r"[-_,](Regular|Roman|Book)$", "", name, flags=re.I)
+    # Lặp: font có thể mang hai hậu tố ("-BoldItalic" đã tách sẵn bằng dấu)
+    for _ in range(2):
+        stripped = _STYLE_SUFFIX.sub("", name)
+        if stripped == name:
+            break
+        name = stripped
     return name.strip()
 
 

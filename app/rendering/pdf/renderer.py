@@ -19,62 +19,130 @@ from app.domain.ir.models import DocumentIR, Issue
 from app.domain.ports import PdfRenderer, RenderConfig, RenderReport, LayoutPlan
 
 
-def _get_font() -> tuple[str | None, str, str]:
-    """Tìm font DejaVuSans hoặc NotoSans trên hệ thống.
-    Returns: (font_path, font_name_without_space, font_name_for_insert)
-    """
-    candidates = [
-        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "DejaVuSans"),
-    ]
-    # Thêm các font fallback
-    for fp in _glob.glob("/usr/share/fonts/**/NotoSans-Regular.ttf", recursive=True):
-        candidates.append((fp, "NotoSansRegular"))
-        break
-    for fp in _glob.glob("/usr/share/fonts/**/*.ttf", recursive=True):
-        fn = fp.lower()
-        if "dejavusans.ttf" in fn:
-            candidates.insert(0, (fp, "DejaVuSans"))
-            break
+#: Thư mục font theo hệ điều hành. Bản trước chỉ dò "/usr/share/fonts/**" nên
+#: trên Windows và macOS KHÔNG tìm thấy gì và im lặng rơi về "helv"
+#: (Helvetica base-14, mã hoá WinAnsi) — font không có glyph tiếng Việt.
+#:
+#: Hậu quả: PDF ra trông "chạy được" nhưng chữ vỡ dấu:
+#:     "Chú ý là điều bạn cần"  ->  "Chú ý là ·i·u b·n c·n"
+#: Và get_text() trả về chính ký tự thay thế đó chứ không phải U+FFFD, nên
+#: kiểm tra tofu thông thường KHÔNG bắt được.
+_FONT_DIRS: tuple[str, ...] = (
+    # Linux
+    "/usr/share/fonts",
+    "/usr/local/share/fonts",
+    os.path.expanduser("~/.fonts"),
+    os.path.expanduser("~/.local/share/fonts"),
+    # macOS
+    "/Library/Fonts",
+    "/System/Library/Fonts",
+    os.path.expanduser("~/Library/Fonts"),
+    # Windows
+    os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts"),
+    os.path.expanduser(r"~\AppData\Local\Microsoft\Windows\Fonts"),
+)
 
-    for path, name in candidates:
-        if os.path.isfile(path):
-            return path, name, name
-    return None, "helv", "helv"
+#: Ký tự thử: mỗi cái cần một dấu phụ khác nhau của tiếng Việt. Font nào vẽ
+#: được cả bốn thì gần như chắc chắn phủ đủ bảng chữ cái tiếng Việt.
+VIETNAMESE_PROBE = "ếộữằ"
+
+#: Thứ tự ưu tiên. Đặt font có nét gần Computer Modern lên trước để bản dịch
+#: của paper LaTeX trông giống bản gốc nhất (docs/07 §5).
+_FONT_PREFERENCE: dict[str, tuple[str, ...]] = {
+    "notoserif": ("NotoSerif-Regular.ttf", "NotoSerif.ttf"),
+    "notosans": ("NotoSans-Regular.ttf", "NotoSans.ttf"),
+    "dejavu": ("DejaVuSans.ttf",),
+    "lmroman": ("lmroman10-regular.otf", "LMRoman10-Regular.otf"),
+    "termes": ("texgyretermes-regular.otf",),
+    "times": ("times.ttf", "Times New Roman.ttf", "TimesNewRoman.ttf"),
+    "arial": ("arial.ttf", "Arial.ttf"),
+    "segoe": ("segoeui.ttf",),
+    "tahoma": ("tahoma.ttf",),
+    "notomono": ("NotoSansMono-Regular.ttf", "NotoMono-Regular.ttf"),
+}
+
+#: Dò theo thứ tự này khi không có yêu cầu cụ thể.
+_DEFAULT_FONT_ORDER: tuple[str, ...] = (
+    "notoserif", "lmroman", "termes", "dejavu", "notosans",
+    "times", "segoe", "arial", "tahoma",
+)
+
+_font_cache: dict[str, str | None] = {}
+
+
+def _iter_font_files():
+    for root in _FONT_DIRS:
+        if not root or not os.path.isdir(root):
+            continue
+        for fp in _glob.glob(os.path.join(root, "**", "*.ttf"), recursive=True):
+            yield fp
+        for fp in _glob.glob(os.path.join(root, "**", "*.otf"), recursive=True):
+            yield fp
+
+
+def font_covers_vietnamese(path: str, probe: str = VIETNAMESE_PROBE) -> bool:
+    """Font này có vẽ được dấu tiếng Việt không?
+
+    Kiểm TRƯỚC khi vẽ, không phải sau: chữ vỡ dấu đã nằm trong PDF thì không sửa
+    được, và deterministic validation rất khó bắt vì pixel vẫn tồn tại
+    (docs/07-rendering.md §5).
+    """
+    try:
+        font = fitz.Font(fontfile=path)
+    except Exception:  # noqa: BLE001 — file font hỏng thì coi như không dùng được
+        return False
+    try:
+        return all(font.has_glyph(ord(ch)) for ch in probe)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _find_font_file(font_key: str) -> str | None:
-    """Tìm file font trên hệ thống từ font_key (ví dụ 'notosans', 'dejavu')."""
-    key_lower = font_key.lower()
+    """Tìm file font theo khoá logic ('notoserif', 'lmroman', ...).
 
-    # Danh sách các file font cần tìm ưu tiên
-    priority_files = {
-        "notosans": ["NotoSans-Regular.ttf", "NotoSansCJK-Regular.ttc"],
-        "notoserif": ["NotoSerif-Regular.ttf"],
-        "notomono": ["NotoMono-Regular.ttf"],
-        "dejavu": ["DejaVuSans.ttf"],
-    }
+    Chỉ trả về font ĐÃ kiểm tra phủ đủ tiếng Việt.
+    """
+    key = font_key.lower()
+    if key in _font_cache:
+        return _font_cache[key]
 
-    # Ưu tiên match đúng tên file
-    for pattern in priority_files.get(key_lower, []):
-        for fp in _glob.glob(f"/usr/share/fonts/**/{pattern}", recursive=True):
-            if os.path.isfile(fp):
+    wanted = {n.lower() for n in _FONT_PREFERENCE.get(key, ())}
+    fallback: str | None = None
+
+    for fp in _iter_font_files():
+        base = os.path.basename(fp).lower()
+        if wanted and base in wanted:
+            if font_covers_vietnamese(fp):
+                _font_cache[key] = fp
                 return fp
+        elif fallback is None and key in base and font_covers_vietnamese(fp):
+            fallback = fp
 
-    # Fallback: partial match với Regular
-    for fp in _glob.glob("/usr/share/fonts/**/*.ttf", recursive=True):
-        fn = fp.lower()
-        if key_lower in fn and "regular" in fn and "old" not in fn and "arabian" not in fn:
-            return fp
-    for fp in _glob.glob("/usr/share/fonts/**/*.otf", recursive=True):
-        fn = fp.lower()
-        if key_lower in fn and "regular" in fn:
-            return fp
+    _font_cache[key] = fallback
+    return fallback
 
-    # Fallback cuối: partial match bất kỳ
-    for fp in _glob.glob("/usr/share/fonts/**/*.ttf", recursive=True):
-        if key_lower in fp.lower() and "old" not in fp.lower():
-            return fp
-    return None
+
+def _get_font() -> tuple[str | None, str, str]:
+    """Chọn font mặc định để vẽ text đã dịch.
+
+    Returns: (đường dẫn file, tên đăng ký, tên dùng khi insert).
+    Trả (None, "helv", "helv") CHỈ khi máy không có font nào phủ tiếng Việt —
+    lúc đó renderer phải gắn cờ FONT_GLYPH_MISSING chứ không được vẽ im lặng.
+    """
+    for key in _DEFAULT_FONT_ORDER:
+        path = _find_font_file(key)
+        if path:
+            name = os.path.splitext(os.path.basename(path))[0]
+            name = "".join(ch for ch in name if ch.isalnum()) or "EmbeddedFont"
+            return path, name, name
+
+    # Quét toàn bộ: máy có thể có font Việt tên khác hoàn toàn
+    for fp in _iter_font_files():
+        if font_covers_vietnamese(fp):
+            name = "".join(ch for ch in os.path.basename(fp) if ch.isalnum())
+            return fp, name, name
+
+    return None, "helv", "helv"
 
 
 def _render_ir(
@@ -94,7 +162,9 @@ def _render_ir(
         font_overrides: dict[element_id, font_key] — dùng font khác cho element cụ thể.
     """
     issues: list[Issue] = []
-    fonts_embedded: list[str] = []
+    # set: font được đăng ký lại trên MỖI trang cho mỗi element, nên list thô
+    # sinh ra hàng trăm bản lặp cùng một tên trong report.
+    fonts_embedded: set[str] = set()
 
     font_overrides = font_overrides or {}
 
@@ -174,7 +244,7 @@ def _render_ir(
                     fontname=resolved_name,
                     fontfile=resolved_path if resolved_path else None,
                 )
-                fonts_embedded.append(resolved_name)
+                fonts_embedded.add(resolved_name)
             except Exception:
                 try:
                     page.insert_text(
@@ -190,7 +260,7 @@ def _render_ir(
     output.close()
 
     return RenderReport(output_uri=output_path, n_pages=len(ir.pages),
-                        fonts_embedded=fonts_embedded, issues=issues)
+                        fonts_embedded=sorted(fonts_embedded), issues=issues)
 
 
 class StrategyARenderer:

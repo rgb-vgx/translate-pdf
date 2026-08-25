@@ -78,10 +78,19 @@ def main():
         issues_count = result.get("issues", 0)
         loops = result.get("loops", 1)
         max_loops = result.get("max_loops", 1)
-        if issues_count == 0:
-            print(f"✅ Pipeline hoàn tất — không có lỗi! ({loops}/{max_loops} loops)")
+        out_path = result.get("output") or ""
+
+        # Nói rõ CÓ ghi file hay không. "Pipeline hoàn tất" mà không có PDF nào
+        # được sinh ra là thông báo gây hiểu nhầm — người dùng đi tìm file.
+        if not out_path:
+            print(f"✅ Hoàn tất — chỉ dựng IR, KHÔNG ghi PDF "
+                  f"({result.get('elements', 0)} element, {result.get('pages', 0)} trang)")
+        elif issues_count == 0:
+            print(f"✅ Hoàn tất — không có lỗi! ({loops}/{max_loops} loops)")
+            print(f"   Đã ghi: {out_path}")
         else:
-            print(f"⚠️  Pipeline hoàn tất — {issues_count} issue(s) ({loops}/{max_loops} loops)")
+            print(f"⚠️  Hoàn tất — {issues_count} issue(s) ({loops}/{max_loops} loops)")
+            print(f"   Đã ghi: {out_path}")
 
         sys.exit(0)
 

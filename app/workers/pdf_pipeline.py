@@ -234,10 +234,13 @@ def run_pipeline(
 
         reg_info = protected_registry.get(t_unit.id)
         if reg_info:
-            result = restore(reg_info["protected"], t_unit.text, target_lang=target_lang)
-            restored_content = result.content
-            if result.issues:
-                issues.extend(result.issues)
+            # KHÔNG đặt tên `result`: biến đó đang giữ kết quả của pipeline và
+            # bị ghi đè ở đây, khiến cuối hàm `"vlm_findings" not in result` gặp
+            # một RestoreResult -> TypeError sau khi PDF ĐÃ ghi xong.
+            restore_result = restore(reg_info["protected"], t_unit.text, target_lang=target_lang)
+            restored_content = restore_result.content
+            if restore_result.issues:
+                issues.extend(restore_result.issues)
         else:
             restored_content = [InlineText(text=t_unit.text)]
 
@@ -346,6 +349,11 @@ def run_pipeline(
 
     else:
         # VLM single-shot review (original behavior)
+        # `result` chỉ được gán trong nhánh agent-loop ở trên. Không khởi tạo ở
+        # đây thì mọi lần chạy không dùng agent-loop (hoặc VLM review lỗi) đều
+        # kết thúc bằng UnboundLocalError — SAU KHI PDF đã ghi xong, nên người
+        # dùng thấy "❌ Lỗi" dù file đã nằm trên đĩa.
+        result: dict = {}
         vlm_findings: list = []
         vlm_issues_count = 0
         try:
@@ -357,7 +365,6 @@ def run_pipeline(
                     base_url=cfg.vlm.base_url,
                     api_key=cfg.vlm.api_key,
                     model=cfg.vlm.model,
-                    proxy=None,
                     timeout=60,
                 )
 
