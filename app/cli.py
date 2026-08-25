@@ -1,9 +1,16 @@
-"""CLI entry point cho PDF Translation Pipeline.
+"""CLI entry point.
 
-Sử dụng:
-    python -m app.cli input.pdf -o output.pdf
-    python -m app.cli input.pdf --source-lang en --target-lang vi
-    python -m app.cli input.pdf --config conf/conf.json
+Hai chế độ, dùng chung toàn bộ khâu hiểu tài liệu:
+
+    python -m app.cli in.pdf --to docx            # PDF -> Word, KHÔNG dịch
+    python -m app.cli in.pdf --to docx -o out.docx
+
+    python -m app.cli in.pdf -o out.pdf           # dịch, giữ layout gốc
+    python -m app.cli in.pdf --skip-translation   # chỉ dựng IR
+
+Chọn định dạng ra theo mục tiêu:
+    docx  dòng chảy, sửa được trong Word, KHÔNG giữ toạ độ gốc
+    pdf   giữ nguyên nền trang, hình và vector của bản gốc
 """
 
 from __future__ import annotations
@@ -13,14 +20,48 @@ import sys
 from pathlib import Path
 
 
+def _run_pdf2word(input_path: Path, args) -> None:
+    """PDF -> Word. Không dịch: chỉ hiểu tài liệu rồi xuất Word."""
+    from app.workers.pdf2word import convert
+
+    out = Path(args.output) if args.output else input_path.with_suffix(".docx")
+    try:
+        res = convert(input_path, out, save_ir=True, progress=lambda m: print(f"  {m}"))
+    except Exception as e:
+        print(f"❌ Lỗi: {e}")
+        if args.debug:
+            import traceback
+            traceback.print_exc()
+        sys.exit(1)
+
+    print()
+    print(f"✅ Đã ghi: {res.output_docx}")
+    print(f"   {res.summary}")
+    print(f"   Phân loại: {res.classification}")
+    if res.ir_path:
+        print(f"   IR: {res.ir_path}")
+    if res.issues:
+        print()
+        print(f"⚠️  {len(res.issues)} cảnh báo:")
+        for i in res.issues[:5]:
+            print(f"     [{i.code.value}] {i.message[:70]}")
+        if len(res.issues) > 5:
+            print(f"     ... còn {len(res.issues) - 5} nữa")
+    sys.exit(0)
+
+
 def main():
 
     parser = argparse.ArgumentParser(
-        description="PDF Translation Pipeline — dịch tài liệu PDF",
+        description="PDF pipeline — chuyển sang Word hoặc dịch giữ layout",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("input_pdf", help="Đường dẫn file PDF đầu vào")
-    parser.add_argument("-o", "--output", help="Đường dẫn file PDF đầu ra (mặc định: input_translated.pdf)")
+    parser.add_argument("-o", "--output", help="Đường dẫn file đầu ra")
+    parser.add_argument(
+        "--to", default="pdf", choices=["pdf", "docx"],
+        help="Định dạng ra: pdf (dịch, giữ layout) hoặc docx (không dịch, dòng chảy)",
+    )
     parser.add_argument("--source-lang", default="en", help="Ngôn ngữ nguồn (mặc định: en)")
     parser.add_argument("--target-lang", default="vi", help="Ngôn ngữ đích (mặc định: vi)")
     parser.add_argument("--config", help="Đường dẫn conf.json (mặc định: conf/conf.json)")
@@ -55,9 +96,12 @@ def main():
         output = str(input_path.parent / f"{input_path.stem}_translated{input_path.suffix}")
 
     print("=" * 60)
-    print("  PDF TRANSLATION PIPELINE")
+    print("  PDF PIPELINE")
     print("=" * 60)
     print()
+
+    if args.to == "docx":
+        return _run_pdf2word(input_path, args)
 
     try:
         from app.workers.pdf_pipeline import run_pipeline
