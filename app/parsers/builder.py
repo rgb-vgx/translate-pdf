@@ -922,6 +922,19 @@ def _anchor_captions(elements: dict) -> None:
         best.caption_id = cap.id
 
 
+MARGIN_BAND_RATIO = 0.08
+"""Dải lề trên/dưới trang. Thứ nằm trọn trong đó là trang trí lặp lại, không
+phải nội dung."""
+
+
+def _in_margin_band(box: BBox, page_height: float) -> bool:
+    if page_height <= 0:
+        return False
+    return box.y1 <= MARGIN_BAND_RATIO * page_height or box.y0 >= (
+        1.0 - MARGIN_BAND_RATIO
+    ) * page_height
+
+
 def _regroup_reference_entries(elements: dict, pages: list) -> None:
     """Gom lại mục tham khảo: một entry = một tài liệu được trích dẫn.
 
@@ -958,14 +971,28 @@ def _regroup_reference_entries(elements: dict, pages: list) -> None:
         heading.level = 1
 
     # 2. Thu thập các block thuộc phần tham khảo
+    #
+    # Phần tham khảo hầu như luôn trải nhiều trang, nên vòng này phải đi qua
+    # được RANH GIỚI TRANG. Mọi thứ lặp lại ở đầu/cuối trang đều không được cắt
+    # mạch: header, footer, số trang — và cả HÌNH trang trí ở dải lề, thứ mà bộ
+    # dò marginalia không thấy vì nó chỉ soi block chữ.
+    #
+    # Trên ReWorld, dải logo ở đầu trang là một FigureElement. Nó cắt mạch ngay
+    # sau trang đầu của phần tham khảo, nên chỉ 19/48 mục được nhận — 29 mục
+    # còn lại nằm lại dưới dạng đoạn văn, mỗi mục vỡ làm đôi. Không cảnh báo,
+    # không thiếu chữ, chỉ là danh sách tham khảo mất cấu trúc.
+    page_heights = {pg.number: pg.size.height for pg in pages}
     tail: list = []
     for el in ordered[heading_idx + 1:]:
         if el.type is ElementType.HEADING and _AFTER_REF_HEADING.match(el.text.strip()):
             break
-        if el.type in (ElementType.PARAGRAPH, ElementType.REFERENCE_ENTRY):
+        if el.type in (ElementType.PARAGRAPH, ElementType.REFERENCE_ENTRY,
+                       ElementType.LIST_ITEM):
             tail.append(el)
         elif el.type in (ElementType.HEADER, ElementType.FOOTER, ElementType.PAGE_NUMBER):
             continue  # marginalia xen giữa không cắt mạch mục tham khảo
+        elif _in_margin_band(el.bbox, page_heights.get(el.page, 0.0)):
+            continue
         else:
             break
     if not tail:
