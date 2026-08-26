@@ -46,15 +46,51 @@
 | [app/parsers/builder.py](app/parsers/builder.py) | Dựng Document IR từ raw extraction | [tests/test_builder_text.py](tests/test_builder_text.py) |
 | [app/rendering/docx/](app/rendering/docx/) | IR → DOCX | [tests/test_docx_export.py](tests/test_docx_export.py) |
 | [app/workers/pdf2word.py](app/workers/pdf2word.py) | **PDF → Word**, không qua bước dịch | [tests/test_pdf2word.py](tests/test_pdf2word.py) |
+| [app/api/service.py](app/api/service.py) | HTTP đồng bộ: upload PDF → tải DOCX | [tests/test_api.py](tests/test_api.py) |
 
 ```bash
-python -m venv .venv && .venv/Scripts/pip install -e ".[dev]"
-pytest                    # 284 test
+python -m venv .venv
+.venv/Scripts/pip install -e ".[parsers,docx,api,dev]"
+pytest                    # 302 test
 lint-imports              # 7 contract kiến trúc
 ```
 
 Các module còn lại trong `app/` là skeleton có docstring mô tả trách nhiệm,
 khớp với cấu trúc trong [docs/10 §5](docs/10-production.md#5-project-structure).
+
+## Chạy như một dịch vụ
+
+```bash
+uvicorn app.asgi:app --host 127.0.0.1 --port 8000
+```
+
+Mở <http://127.0.0.1:8000> có sẵn form upload để thử. Gọi từ script:
+
+```bash
+curl -D- -o out.docx -F "file=@tai-lieu.pdf" http://127.0.0.1:8000/convert
+#   200 + file DOCX, kèm header X-Pages / X-Elements / X-Warnings / X-Seconds
+#   400  không phải PDF, hoặc file rỗng
+#   413  vượt 50MB
+#   422  vượt 200 trang
+```
+
+| | |
+|---|---|
+| `POST /convert` | multipart `file` → trả về DOCX |
+| `GET /healthz` | kiểm tra sống |
+| `GET /` | form upload |
+
+**Đây là bước 1, cố tình làm đồng bộ.** Mỗi request giữ một thread suốt thời
+gian xử lý (~15 giây cho tài liệu 21 trang), nên nó đủ để thử và demo chứ chưa
+đủ cho nhiều người dùng cùng lúc. Hàm chuyển đổi được **tiêm vào** ở
+[app/asgi.py](app/asgi.py), nên bước 2 — hàng đợi, theo thiết kế ở
+[docs/10 §2](docs/10-production.md) — chỉ đổi thứ được tiêm, route không phải
+viết lại. Đó cũng là thứ giữ contract kiến trúc: `app.api` nằm **dưới**
+`app.workers` nên tầng HTTP không được tự gọi việc nặng.
+
+PDF là đầu vào không tin cậy, nên [app/api/service.py](app/api/service.py) chặn
+kích thước theo từng khối đọc, kiểm chữ ký `%PDF-` thay vì tin phần mở rộng, và
+không bao giờ dùng tên file người dùng gửi lên để dựng đường dẫn ghi.
 
 ## Hai đường ra, dùng chung khâu hiểu tài liệu
 
