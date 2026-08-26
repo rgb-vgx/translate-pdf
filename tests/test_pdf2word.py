@@ -175,6 +175,7 @@ def _ir_of(pdf: Path, tmp_path: Path) -> DocumentIR:
 
 
 _TABLE_REF_RE = re.compile(r"(?i)(?<![A-Za-z])Table\s+(\d+)")
+_REF_ENTRY_NUM_RE = re.compile(r"^\s*\[?(\d{1,3})[\].]")
 _CAPTION_LABEL_RE = re.compile(r"(?i)^\s*(?:table|figure|fig\.?|bảng)(?![A-Za-z])")
 
 
@@ -196,6 +197,29 @@ def test_table_count_matches_the_documents_own_numbering(pdf: Path, tmp_path: Pa
 
     found = sum(1 for el in ir.elements.values() if isinstance(el, TableElement))
     assert found == max(numbers), f"đánh số tới Table {max(numbers)} nhưng dựng được {found}"
+
+
+@pytest.mark.parametrize("pdf", DOCS, ids=lambda p: p.stem[:24])
+def test_reference_list_has_no_gaps(pdf: Path, tmp_path: Path) -> None:
+    """Mục tham khảo phải đánh số liên tục 1..N, không thiếu số nào.
+
+    Lại là nhãn lấy từ chính tài liệu. Thiếu một số nghĩa là hai mục đã dính
+    làm một — mục sau biến mất khỏi danh sách vì marker "[7]" không còn ở đầu
+    chuỗi, và không có cảnh báo nào vì chữ vẫn còn đủ.
+    """
+    ir = _ir_of(pdf, tmp_path)
+    numbers = sorted(
+        int(m.group(1))
+        for el in ir.elements.values()
+        if el.type is ElementType.REFERENCE_ENTRY
+        and (m := _REF_ENTRY_NUM_RE.match(el.text))
+    )
+    if len(numbers) < 5:
+        pytest.skip("tài liệu không có danh sách tham khảo đánh số")
+
+    assert numbers == list(range(1, len(numbers) + 1)), (
+        f"thiếu {sorted(set(range(1, max(numbers) + 1)) - set(numbers))}"
+    )
 
 
 @pytest.mark.parametrize("pdf", DOCS, ids=lambda p: p.stem[:24])
