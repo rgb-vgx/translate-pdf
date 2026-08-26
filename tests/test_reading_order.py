@@ -290,6 +290,34 @@ def test_plain_paragraph_indent_still_splits() -> None:
     assert len(paras) == 2
 
 
+def test_geometric_bullets_are_recognised() -> None:
+    """● là dấu đầu dòng phổ biến nhất trên tài liệu tiếng Việt thử nghiệm —
+    106 lần, so với 23 lần của •.
+
+    Thiếu nó thì mục danh sách vừa mất nhãn LIST_ITEM, vừa mất luật thụt lề
+    treo, nên MỖI DÒNG thành một đoạn riêng.
+    """
+    for ch in "●○▪■◆➢▶":
+        assert is_list_item(f"{ch} mục danh sách"), ch
+
+
+def test_maths_and_footnote_marks_are_not_bullets() -> None:
+    """√ ∈ ∪ − × hay đứng đầu dòng nhưng là ký hiệu toán; ∗ † ‡ là dấu chú
+    thích chân trang, đã có bộ dò riêng."""
+    for ch in "√∈∪−×∗†‡":
+        assert not is_list_item(f"{ch} nội dung"), ch
+
+
+def test_black_circle_bullet_merges_its_continuation_line() -> None:
+    """Trường hợp thật: dòng nối thụt vào 17.8pt so với dấu ●."""
+    lines = [
+        line("l1", 100, "● Tạo lập và duy trì sân chơi thường xuyên cho các", x0=89.8, x1=547.3),
+        line("l2", 116, "người chơi bóng bàn phong trào không phân biệt", x0=107.6, x1=547.3),
+    ]
+    paras = merge_lines_into_paragraphs(lines, column_width=470.0, line_height=14.0)
+    assert len(paras) == 1
+
+
 def test_is_list_item_recognises_common_markers() -> None:
     assert is_list_item("• bullet")
     assert is_list_item("1. numbered")

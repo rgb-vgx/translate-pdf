@@ -58,7 +58,20 @@ FULL_LINE_RATIO = 0.90
 
 ORDER_CONFIDENCE_ESCALATE = 0.60
 
-_LIST_MARKER = re.compile(r"^\s*(?:[•‣◦⁃∙*\-–—]|\(?\d{1,2}[.)]|\(?[a-z][.)])\s+")
+BULLET_CHARS = "•‣◦⁃∙●○▪▫■□◆◇➢➤▶►*-–—"
+"""Ký tự mở đầu mục danh sách.
+
+Gồm cả nhóm hình học (● ○ ▪ ■ ◆ ...) chứ không chỉ •. Trên một tài liệu tiếng
+Việt thật, ● xuất hiện 106 lần trong khi • chỉ 23 — thiếu nó thì mọi mục danh
+sách của tài liệu đó vừa mất nhãn LIST_ITEM, vừa mất luôn luật thụt lề treo,
+nên MỖI DÒNG thành một đoạn riêng.
+
+KHÔNG gồm √ ∈ ∪ − ×: chúng là ký hiệu toán, cũng hay đứng đầu dòng. Cũng không
+gồm ∗ † ‡ — đó là dấu chú thích chân trang, đã có FOOTNOTE_MARKER_RE lo."""
+
+_LIST_MARKER = re.compile(
+    r"^\s*(?:[" + re.escape(BULLET_CHARS) + r"]|\(?\d{1,2}[.)]|\(?[a-z][.)])\s+"
+)
 
 _REF_LABEL = re.compile(r"^\s*\[\d{1,3}\]\s+[A-Z]")
 """Nhãn mục tham khảo: "[7] Susan E. Embretson...".
