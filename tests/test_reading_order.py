@@ -299,6 +299,41 @@ def test_is_list_item_recognises_common_markers() -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Nhãn mục tham khảo "[N]"
+# --------------------------------------------------------------------------- #
+
+
+def test_bracket_label_starts_a_new_reference_entry() -> None:
+    """Dòng trước dài hết cột nên không có tín hiệu "dòng cuối ngắn".
+
+    Thiếu luật này thì hai mục tham khảo dính làm một, và mục sau biến mất khỏi
+    danh sách vì marker "[7]" không còn ở đầu chuỗi.
+    """
+    col_w = 470.0
+    lines = [
+        line("l1", 100, "doi:10.1177/20965311261450994 and more text to the very end",
+             x1=540.0),
+        line("l2", 112, "[7] Susan E. Embretson and Steven P. Reise. 2025.", x1=540.0),
+    ]
+    paras = merge_lines_into_paragraphs(lines, column_width=col_w, line_height=12.0)
+    assert len(paras) == 2
+
+
+def test_citation_at_line_start_does_not_split_a_paragraph() -> None:
+    """"...as shown in / [12], the model..." vẫn là MỘT đoạn.
+
+    Đây là lý do nhãn mục tham khảo phải có chữ HOA ngay sau dấu ngoặc.
+    """
+    col_w = 470.0
+    lines = [
+        line("l1", 100, "the effect has been measured before, as shown in", x1=540.0),
+        line("l2", 112, "[12], the model recovers the same ordering here", x1=540.0),
+    ]
+    paras = merge_lines_into_paragraphs(lines, column_width=col_w, line_height=12.0)
+    assert len(paras) == 1
+
+
+# --------------------------------------------------------------------------- #
 
 
 def test_evaluate_order_metrics() -> None:

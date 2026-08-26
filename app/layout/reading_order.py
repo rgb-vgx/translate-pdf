@@ -59,6 +59,17 @@ FULL_LINE_RATIO = 0.90
 ORDER_CONFIDENCE_ESCALATE = 0.60
 
 _LIST_MARKER = re.compile(r"^\s*(?:[•‣◦⁃∙*\-–—]|\(?\d{1,2}[.)]|\(?[a-z][.)])\s+")
+
+_REF_LABEL = re.compile(r"^\s*\[\d{1,3}\]\s+[A-Z]")
+"""Nhãn mục tham khảo: "[7] Susan E. Embretson...".
+
+Tách riêng khỏi _LIST_MARKER vì hai thứ dùng ở hai chỗ khác nhau: cái này chỉ
+để CẮT ĐOẠN, còn _LIST_MARKER còn quyết định ElementType.LIST_ITEM — mà mục
+tham khảo phải mang type riêng của nó.
+
+Bắt buộc có chữ HOA sau dấu ngoặc. Không có chốt đó thì một dòng thân bài bắt
+đầu bằng trích dẫn ("...as shown in
+[12], the model...") cũng bị cắt."""
 _SENTENCE_END = (".", "!", "?", ":", ";", "。", "！", "？")
 
 
@@ -481,7 +492,7 @@ def should_start_paragraph(
         return True, "font_size"
     if cur.font_family and prev.font_family and cur.font_family != prev.font_family:
         return True, "font_family"
-    if _LIST_MARKER.match(cur.text):
+    if _LIST_MARKER.match(cur.text) or _REF_LABEL.match(cur.text):
         return True, "list_marker"
     if _is_hanging_indent(head or prev, cur, line_height=line_height):
         return False, ""
