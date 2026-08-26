@@ -51,12 +51,26 @@ class Pdf2WordResult:
         )
 
 
+class TooManyPages(ValueError):
+    """Tài liệu vượt trần số trang cho phép.
+
+    Là ValueError chứ không phải Issue: đây không phải mất mát nội dung mà là
+    từ chối phục vụ, và phải xảy ra TRƯỚC khi tốn công.
+    """
+
+    def __init__(self, pages: int, limit: int):
+        super().__init__(f"{pages} trang, vượt trần {limit}")
+        self.pages = pages
+        self.limit = limit
+
+
 def convert(
     input_pdf: str | Path,
     output_docx: str | Path | None = None,
     *,
     asset_dir: str | Path | None = None,
     save_ir: bool = False,
+    max_pages: int | None = None,
     progress=None,
 ) -> Pdf2WordResult:
     """Chuyển một PDF thành DOCX.
@@ -66,6 +80,12 @@ def convert(
             mục này thì hình KHÔNG nhúng được — DOCX chỉ còn chỗ trống có tên.
         save_ir: ghi kèm Document IR dạng JSON. Rẻ và rất đáng: render lại từ IR
             nhanh hơn chạy lại cả pipeline hàng chục lần.
+        max_pages: trần số trang, kiểm TRƯỚC khi làm gì. Cần khi đầu vào đến từ
+            người lạ: một file 5MB có thể chứa hàng nghìn trang, và chi phí ở
+            đây tỉ lệ với SỐ TRANG chứ không với kích thước file.
+
+    Raises:
+        TooManyPages: khi vượt `max_pages`.
     """
     t0 = time.time()
     src_path = Path(input_pdf)
@@ -76,6 +96,9 @@ def convert(
 
     doc = pymupdf.open(src_path)
     try:
+        if max_pages is not None and doc.page_count > max_pages:
+            raise TooManyPages(doc.page_count, max_pages)
+
         source = PyMuPDFPageSource(doc)
         extractor = PyMuPDFExtractor(asset_dir=assets)
 
