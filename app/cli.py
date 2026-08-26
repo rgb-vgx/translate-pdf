@@ -136,6 +136,16 @@ def main():
             print(f"⚠️  Hoàn tất — {issues_count} issue(s) ({loops}/{max_loops} loops)")
             print(f"   Đã ghi: {out_path}")
 
+        # File LUÔN được ghi và luôn tải được (docs/08 §5.4). Exit code chỉ nói
+        # cho SCRIPT biết chất lượng có đủ để giao thẳng hay không — để dùng được
+        # trong CI và trong vòng lặp xử lý hàng loạt mà không phải parse stdout.
+        #
+        #   0  giao được (good / acceptable_with_warnings)
+        #   2  cần xem lại (retry_recommended / needs_review, hoặc có lỗi chặn)
+        verdict = result.get("verdict")
+        if verdict in ("retry_recommended", "needs_review"):
+            print(f"   → exit 2: verdict={verdict}, xem {Path(out_path).with_suffix('.quality.json')}")
+            sys.exit(2)
         sys.exit(0)
 
     except ImportError as e:

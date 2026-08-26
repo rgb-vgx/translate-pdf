@@ -42,6 +42,12 @@ from app.parsers.pdf.tables import find_table_regions
 from app.parsers.pdf.extractor import PyMuPDFExtractor, PyMuPDFPageSource
 from app.rendering.pdf.renderer import StrategyARenderer, StrategyBRenderer
 from app.rendering.engine import ColumnFlowLayoutEngine
+from app.validation import (
+    PreRenderValidator,
+    TranslationQaValidator,
+    render_report,
+    report_dict,
+)
 from app.translation.placeholders import protect, restore, check_translation
 from app.translation.openai_compat import OpenAICompatTranslator
 from app.domain.document.inspector import inspect
@@ -285,7 +291,26 @@ def run_pipeline(
             use_strategy_b = False
 
     # ---------------------------------------------------------------
+    # 9b. Pre-render validation (docs/08 §2)
+    #
+    # Chạy TRƯỚC khi vẽ: lỗi bắt ở đây còn kịp nới lỏng, đẩy tràn hoặc dịch
+    # lại, còn bắt sau khi render thì đã tốn cả lượt vẽ.
+    # ---------------------------------------------------------------
+    print("🧪 Pre-render checks...")
+    pre_issues = list(TranslationQaValidator().validate(ir, translated_ir))
+    if layout_plan is not None:
+        pre_issues += PreRenderValidator(glyph_check=_glyph_check).validate(
+            ir, translated_ir, layout_plan, render_cfg
+        )
+    issues.extend(pre_issues)
+    _print_issue_summary(pre_issues)
+
+    # ---------------------------------------------------------------
     # 10. Render
+    #
+    # Vẫn vẽ dù pre_issues có ERROR. docs/08 §5.4: LUÔN cho tải file kèm
+    # report trung thực — giữ file lại không giúp ai, nói rõ trang nào hỏng
+    # thì có.
     # ---------------------------------------------------------------
     print("🎨 Rendering...")
 
@@ -395,9 +420,27 @@ def run_pipeline(
             print(f"   ⚠️ VLM review error (non-fatal): {e}")
 
     # ---------------------------------------------------------------
+    # 11b. Post-render validation + Quality Score (docs/08 §3, §5)
+    # ---------------------------------------------------------------
+    print("🧮 Post-render checks + scoring...")
+    quality, quality_issues = _score_output(
+        src_ir=ir,
+        tgt_ir=translated_ir,
+        output_pdf=output_pdf,
+        source_pdf=input_pdf,
+        issues=issues,
+    )
+    issues = quality_issues
+    quality_path = Path(output_pdf).with_suffix(".quality.json")
+    with open(quality_path, "w", encoding="utf-8") as f:
+        json.dump(report_dict(quality, issues), f, indent=2, ensure_ascii=False)
+
+    # ---------------------------------------------------------------
     # 12. Done
     # ---------------------------------------------------------------
     print()
+    print(render_report(quality, issues))
+    print(f"   Quality: {quality_path}")
     print(f"✅ Done! Output: {output_pdf}")
     print(f"📊 Stats:")
     print(f"   Pages: {len(ir.pages)}")
@@ -424,6 +467,9 @@ def run_pipeline(
             "loops": 1,
             "max_loops": max_loops,
         }
+    result["quality"] = report_dict(quality, issues)
+    result["verdict"] = quality.verdict
+    result["overall"] = quality.overall
 
     # Lưu IR ra JSON để debug
     ir_path = Path(output_pdf).with_suffix(".ir.json")
@@ -432,3 +478,69 @@ def run_pipeline(
     print(f"   IR: {ir_path}")
 
     return result
+
+
+# =========================================================================== #
+# Validation & scoring — ráp nối, KHÔNG chứa logic kiểm tra
+#
+# Mọi luật kiểm nằm trong app/validation. Ở đây chỉ TIÊM phụ thuộc vào: đây là
+# tầng orchestrator, tầng duy nhất được phép biết cả app.parsers, app.rendering
+# lẫn app.validation cùng lúc. Nhờ vậy round-trip check đọc lại PDF được mà
+# app.validation không phải import app.parsers — contract kiến trúc còn nguyên.
+# =========================================================================== #
+
+
+def _glyph_check(style, text):
+    """Bọc `resolve_font` cho vừa chữ ký `GlyphCheck` của PreRenderValidator."""
+    from app.rendering.fonts import resolve_font
+
+    return resolve_font(style, text, lang="vi").issues
+
+
+def _print_issue_summary(issues, limit: int = 3) -> None:
+    if not issues:
+        print("   ✅ không có vấn đề")
+        return
+    counts: dict[str, int] = {}
+    for i in issues:
+        counts[i.code.value] = counts.get(i.code.value, 0) + 1
+    top = sorted(counts.items(), key=lambda kv: -kv[1])
+    print(f"   ⚠️  {len(issues)} vấn đề: " + ", ".join(f"{k}×{v}" for k, v in top[:limit]))
+
+
+def _score_output(*, src_ir, tgt_ir, output_pdf: str, source_pdf: str, issues: list):
+    """Chạy hai validator hậu-render rồi chấm điểm. Trả về (QualityScore, issues).
+
+    Round-trip và post-render dùng CHUNG một lần đọc lại PDF: mở và parse cùng
+    một file hai lần tốn đúng bằng một lần parse thừa.
+
+    Lỗi ở đây không được làm hỏng cả lần chạy — PDF đã nằm trên đĩa rồi. Đo
+    không được thì nói là không đo được, chứ không ném ra ngoài.
+    """
+    from app.validation import (
+        DeterministicScorer,
+        PostRenderValidator,
+        RoundtripValidator,
+        pymupdf_reparse,
+    )
+
+    all_issues = list(issues)
+    try:
+        source_size = Path(source_pdf).stat().st_size
+    except OSError:
+        source_size = 0
+
+    try:
+        roundtrip = RoundtripValidator(pymupdf_reparse, output_pdf)
+        all_issues += roundtrip.validate(src_ir, tgt_ir)
+        post = PostRenderValidator(
+            pymupdf_reparse, output_pdf,
+            source_size=source_size,
+            reparsed=roundtrip.reparsed(),
+        )
+        all_issues += post.validate(src_ir, tgt_ir)
+    except Exception as e:  # noqa: BLE001 — PDF đã ghi xong, không được ném ra
+        print(f"   ⚠️ không đọc lại được PDF đầu ra ({e}) — bỏ qua check hậu-render")
+
+    scorer = DeterministicScorer(measured_glyphs=True)
+    return scorer.score(src_ir, tgt_ir, all_issues), all_issues
