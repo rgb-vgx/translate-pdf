@@ -1,3 +1,14 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+# Chỉ `app` là package. Không khai báo thì setuptools tự dò và thấy cả `conf`
+# (thư mục có file nhưng không phải Python), rồi từ chối cài với lỗi
+# "Multiple top-level packages discovered in a flat-layout" — tức là `pip
+# install -e .` trong README hỏng.
+[tool.setuptools]
+packages = ["app"]
+
 [project]
 name = "pdf-translate"
 version = "0.1.0"
@@ -27,9 +38,19 @@ parsers = [
 docx = [
     "python-docx>=1.1",   # xuất IR -> DOCX
 ]
+# Bước 1: HTTP đồng bộ. Đủ để chạy `uvicorn app.asgi:app` và thử.
+api = [
+    "fastapi>=0.111",
+    "uvicorn[standard]>=0.30",
+    "python-multipart>=0.0.9",  # BẮT BUỘC để FastAPI nhận được multipart upload;
+                                # thiếu nó thì route /convert chết lúc đăng ký.
+]
+# Bước 2: hàng đợi + lưu trữ bền vững (docs/10-production.md §2, §3).
+# Chưa có code nào dùng — để sẵn cho lần mở rộng sau.
 serving = [
     "fastapi>=0.111",
     "uvicorn[standard]>=0.30",
+    "python-multipart>=0.0.9",
     "dramatiq[redis]>=1.17",
     "sqlalchemy>=2.0",
     "psycopg[binary]>=3.2",
@@ -79,8 +100,13 @@ name = "Tầng: orchestrator -> adapters -> domain"
 type = "layers"
 layers = [
     # app.pipeline và app.workers là tầng điều phối: chúng được phép biết tất cả.
-    # Đây là tầng DUY NHẤT có đặc quyền đó.
-    "app.cli",
+    # Đây là tầng DUY NHẤT có đặc quyền đó — app.cli và app.asgi là hai điểm vào
+    # (CLI và HTTP), cũng chỉ làm việc ráp nối.
+    #
+    # app.api nằm DƯỚI app.workers là có chủ đích: tầng HTTP không được tự gọi
+    # việc nặng, nó chỉ nhận hàm xử lý được TIÊM VÀO. Nhờ vậy khi thêm hàng đợi
+    # (docs/10 §2) chỉ cần đổi thứ được tiêm ở app/asgi.py.
+    "app.cli : app.asgi",
     "app.pipeline : app.workers",
     "app.api",
     "app.parsers | app.translation | app.rendering | app.validation",
