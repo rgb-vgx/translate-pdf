@@ -48,27 +48,39 @@
 | [app/workers/pdf2word.py](app/workers/pdf2word.py) | **PDF → Word**, không qua bước dịch | [tests/test_pdf2word.py](tests/test_pdf2word.py) |
 | [app/api/service.py](app/api/service.py) | HTTP: upload PDF → lưu local → tải DOCX | [tests/test_api.py](tests/test_api.py) |
 
-```bash
+```powershell
 python -m venv .venv
 .venv/Scripts/pip install -e ".[parsers,docx,api,dev]"
-pytest                    # 313 test
-lint-imports              # 7 contract kiến trúc
+.venv/Scripts/pytest              # 313 test
+.venv/Scripts/lint-imports        # 7 contract kiến trúc
 ```
+
+Mọi lệnh gọi qua `.venv/Scripts/` — hoặc kích hoạt venv một lần bằng
+`.venv/Scripts/Activate.ps1` rồi gọi tên trần.
 
 Các module còn lại trong `app/` là skeleton có docstring mô tả trách nhiệm,
 khớp với cấu trúc trong [docs/10 §5](docs/10-production.md#5-project-structure).
 
 ## Chạy như một dịch vụ
 
-```bash
-uvicorn app.asgi:app --host 127.0.0.1 --port 8000
+```powershell
+$env:PYTHONUTF8 = "1"
+.venv/Scripts/uvicorn.exe app.asgi:app --host 127.0.0.1 --port 8000
 ```
+
+Phải gọi qua đường dẫn trong venv. `uvicorn` trần chỉ có trên PATH sau khi kích
+hoạt venv (`.venv/Scripts/Activate.ps1`); không kích hoạt thì PowerShell báo
+`CommandNotFoundException`. `PYTHONUTF8=1` để console cp1252 không làm chết
+phần in tiếng Việt.
 
 Mở <http://127.0.0.1:8000> có sẵn form upload để thử. Gọi từ script:
 
-```bash
-curl -D- -o out.docx -F "file=@tai-lieu.pdf" http://127.0.0.1:8000/convert
+```powershell
+curl.exe -D- -o out.docx -F "file=@tai-lieu.pdf" http://127.0.0.1:8000/convert
 ```
+
+Trên PowerShell phải là `curl.exe`: `curl` trần là alias của `Invoke-WebRequest`
+và không hiểu `-F`.
 
 ```
 HTTP/1.1 200 OK
