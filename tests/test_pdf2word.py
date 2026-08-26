@@ -167,15 +167,31 @@ def test_every_sample_converts(pdf: Path, tmp_path: Path) -> None:
 # --------------------------------------------------------------------------- #
 
 
+_IR_CACHE: dict[str, DocumentIR] = {}
+
+
 def _ir_of(pdf: Path, tmp_path: Path) -> DocumentIR:
-    res = convert(pdf, tmp_path / f"{pdf.stem}.docx", save_ir=True)
-    return DocumentIR.model_validate(
-        json.loads(Path(res.ir_path or "").read_text(encoding="utf-8"))
-    )
+    """IR của một PDF, dựng MỘT lần rồi dùng lại.
+
+    Các bất biến dưới đây chỉ ĐỌC IR, nên chuyển lại cho từng test là lãng phí
+    thuần: tài liệu lớn nhất mất 15 giây, nhân với số bất biến thì cả bộ test
+    chậm tới mức không ai chạy nó nữa — và một bộ test không ai chạy thì không
+    bảo vệ được gì.
+    """
+    cached = _IR_CACHE.get(str(pdf))
+    if cached is None:
+        res = convert(pdf, tmp_path / f"{pdf.stem}.docx", save_ir=True)
+        cached = DocumentIR.model_validate(
+            json.loads(Path(res.ir_path or "").read_text(encoding="utf-8"))
+        )
+        _IR_CACHE[str(pdf)] = cached
+    return cached
 
 
 _TABLE_REF_RE = re.compile(r"(?i)(?<![A-Za-z])Table\s+(\d+)")
 _REF_ENTRY_NUM_RE = re.compile(r"^\s*\[?(\d{1,3})[\].]")
+_CAPTION_NUM_RE = re.compile(r"(?i)^\s*(figure|fig\.?|table|bảng)\s*(\d+)")
+_FIGURE_MENTION_RE = re.compile(r"(?i)(?<![a-z])Figure\s+(\d+)")
 _CAPTION_LABEL_RE = re.compile(r"(?i)^\s*(?:table|figure|fig\.?|bảng)(?![A-Za-z])")
 
 
@@ -220,6 +236,32 @@ def test_reference_list_has_no_gaps(pdf: Path, tmp_path: Path) -> None:
     assert numbers == list(range(1, len(numbers) + 1)), (
         f"thiếu {sorted(set(range(1, max(numbers) + 1)) - set(numbers))}"
     )
+
+
+@pytest.mark.parametrize("pdf", DOCS, ids=lambda p: p.stem[:24])
+def test_every_figure_the_text_mentions_has_a_caption(pdf: Path, tmp_path: Path) -> None:
+    """Mỗi "Figure N" thân bài nhắc tới phải có một caption mang đúng số đó.
+
+    Bắt được kiểu hỏng mà không phép đo chữ nào thấy: caption viết không có dấu
+    phân cách ("Figure 1 ReWorld follows...") từng không được nhận là caption
+    nào cả — chữ vẫn còn nguyên, chỉ là trôi thành đoạn văn giữa hai hình.
+    """
+    ir = _ir_of(pdf, tmp_path)
+    captioned = {
+        int(m.group(2))
+        for el in ir.elements.values()
+        if el.type is ElementType.CAPTION
+        and (m := _CAPTION_NUM_RE.match(el.text))
+        and m.group(1).lower() not in ("table", "bảng")
+    }
+    text = " ".join(
+        el.text for el in ir.elements.values() if isinstance(el, TextElement)
+    )
+    mentioned = {int(n) for n in _FIGURE_MENTION_RE.findall(text)}
+    if not mentioned:
+        pytest.skip("tài liệu không nhắc tới hình nào theo số")
+
+    assert not (mentioned - captioned), f"thiếu caption cho {sorted(mentioned - captioned)}"
 
 
 @pytest.mark.parametrize("pdf", DOCS, ids=lambda p: p.stem[:24])
