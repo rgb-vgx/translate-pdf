@@ -20,6 +20,10 @@ scratch/
 *.ir.json
 *.translated.pdf
 
+# Nơi ghi output khi chạy thử / benchmark. Nội dung là file sinh ra, không phải
+# nguồn — và DOCX của corpus có thể vài MB mỗi file.
+tests/output_translated/
+
 # Model weight — tải riêng, không bao giờ vào git
 models/
 *.onnx
