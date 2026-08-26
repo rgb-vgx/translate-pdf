@@ -16,6 +16,7 @@ Các bất biến được chốt ở đây:
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -26,7 +27,8 @@ import pytest  # noqa: E402
 pytest.importorskip("pymupdf", reason="cần pymupdf")
 pytest.importorskip("docx", reason="cần python-docx")
 
-from app.domain.ir.models import DocumentIR  # noqa: E402
+from app.domain.ir.enums import ElementType  # noqa: E402
+from app.domain.ir.models import DocumentIR, TableElement, TextElement  # noqa: E402
 from app.workers.pdf2word import Pdf2WordResult, convert, convert_ir  # noqa: E402
 
 INPUT = Path(__file__).resolve().parents[1] / "tests" / "input"
@@ -158,3 +160,69 @@ def test_every_sample_converts(pdf: Path, tmp_path: Path) -> None:
 
     doc = docx.Document(res.output_docx)
     assert not [p.text for p in doc.paragraphs if "không nhúng được" in p.text]
+
+
+# --------------------------------------------------------------------------- #
+# Bất biến cấu trúc, đo trên chính tài liệu — không cần nhãn ngoài
+# --------------------------------------------------------------------------- #
+
+
+def _ir_of(pdf: Path, tmp_path: Path) -> DocumentIR:
+    res = convert(pdf, tmp_path / f"{pdf.stem}.docx", save_ir=True)
+    return DocumentIR.model_validate(
+        json.loads(Path(res.ir_path or "").read_text(encoding="utf-8"))
+    )
+
+
+_TABLE_REF_RE = re.compile(r"(?i)(?<![A-Za-z])Table\s+(\d+)")
+_CAPTION_LABEL_RE = re.compile(r"(?i)^\s*(?:table|figure|fig\.?|bảng)(?![A-Za-z])")
+
+
+@pytest.mark.parametrize("pdf", DOCS, ids=lambda p: p.stem[:24])
+def test_table_count_matches_the_documents_own_numbering(pdf: Path, tmp_path: Path) -> None:
+    """Số bảng phải khớp số hiệu "Table N" cao nhất mà chính tài liệu dùng.
+
+    Đây là nhãn MIỄN PHÍ và đáng tin: tác giả tự đánh số bảng của mình. Thiếu
+    bảng nghĩa là một bảng đã thành các đoạn văn rời rạc; thừa bảng nghĩa là
+    một khối chữ nào đó đã bị biến thành lưới.
+    """
+    ir = _ir_of(pdf, tmp_path)
+    text = " ".join(
+        el.text for el in ir.elements.values() if isinstance(el, TextElement)
+    )
+    numbers = {int(n) for n in _TABLE_REF_RE.findall(text)}
+    if not numbers:
+        pytest.skip("tài liệu không có bảng được đánh số")
+
+    found = sum(1 for el in ir.elements.values() if isinstance(el, TableElement))
+    assert found == max(numbers), f"đánh số tới Table {max(numbers)} nhưng dựng được {found}"
+
+
+@pytest.mark.parametrize("pdf", DOCS, ids=lambda p: p.stem[:24])
+def test_no_caption_is_left_orphaned(pdf: Path, tmp_path: Path) -> None:
+    """Caption không gắn được vào hình/bảng nào = hình hoặc bảng đó đã mất."""
+    ir = _ir_of(pdf, tmp_path)
+    orphans = [
+        el.text[:60]
+        for el in ir.elements.values()
+        if el.type is ElementType.CAPTION and not getattr(el, "anchor_id", None)
+    ]
+    assert not orphans, orphans
+
+
+@pytest.mark.parametrize("pdf", DOCS, ids=lambda p: p.stem[:24])
+def test_caption_text_does_not_leak_into_table_cells(pdf: Path, tmp_path: Path) -> None:
+    """Ô bảng không được bắt đầu bằng "Table N" / "Figure N".
+
+    Vùng bảng trùm lên caption thì chữ caption vào thẳng hàng tiêu đề, và lưới
+    trông vẫn hợp lệ nên không có cảnh báo nào.
+    """
+    ir = _ir_of(pdf, tmp_path)
+    leaked = [
+        (el.id, "".join(getattr(i, "text", "") for i in cell.content)[:50])
+        for el in ir.elements.values()
+        if isinstance(el, TableElement)
+        for cell in el.cells
+        if _CAPTION_LABEL_RE.match("".join(getattr(i, "text", "") for i in cell.content))
+    ]
+    assert not leaked, leaked

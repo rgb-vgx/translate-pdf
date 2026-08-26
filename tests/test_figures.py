@@ -116,8 +116,13 @@ def test_image_block_id_matches_lookup_scheme(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(not _HAS_PDF, reason="cần PDF mẫu trong tests/input/")
 def test_figures_reach_the_ir_with_captions(tmp_path: Path) -> None:
-    import pymupdf.layout  # noqa: F401
+    """Chạy đúng đường mà worker chạy — KHÔNG import pymupdf.layout.
 
+    `import pymupdf.layout` bật model ONNX cho find_tables() ở phạm vi TOÀN
+    TIẾN TRÌNH. Import nó ở đây làm mọi test chạy sau đó thấy một bộ dò bảng
+    khác với bộ mà production dùng, nên bộ test đo nhầm hệ thống. Xem
+    app/parsers/pdf/tables.py để biết vì sao production không bật nó.
+    """
     from app.domain.document.classifier import classify_to_profile
     from app.domain.document.inspector import inspect
     from app.parsers.builder import build_ir

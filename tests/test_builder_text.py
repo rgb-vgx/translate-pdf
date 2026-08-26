@@ -19,6 +19,8 @@ from app.domain.ir.geometry import BBox  # noqa: E402
 from app.domain.ir.inline import InlineText, plain_text  # noqa: E402
 from app.domain.ir.models import FigureElement, SourceRef, TextElement  # noqa: E402
 from app.domain.ir.enums import ParserTier  # noqa: E402
+from app.domain.ports import RawExtraction  # noqa: E402
+from app.domain.ir.geometry import Size  # noqa: E402
 from app.layout.reading_order import LayoutBlock, LineBlock  # noqa: E402
 from app.parsers.builder import (  # noqa: E402
     HEADING_TITLED_RE,
@@ -26,6 +28,8 @@ from app.parsers.builder import (  # noqa: E402
     _has_adjacent_caption,
     _mostly_inside_any,
     _regions_from_captions,
+    _split_regions_at_captions,
+    raw_blocks_to_layout_blocks,
     _relabel_subfigure_captions,
     _infer_heading_level,
     _join_lines,
@@ -407,6 +411,82 @@ def test_blocks_in_another_column_are_not_pulled_in() -> None:
         blocks, [_b(107, 645, 504, 667)], body_font_size=11.0, covered=[]
     )
     assert regions == []
+
+
+# --------------------------------------------------------------------------- #
+# Caption nằm trong vùng bảng là RANH GIỚI, không phải nội dung
+# --------------------------------------------------------------------------- #
+
+
+def _reg(y0, y1, x0=70.0, x1=540.0):
+    from app.parsers.pdf.tables import TableRegion
+
+    return TableRegion(bbox=_b(x0, y0, x1, y1), source="ruling")
+
+
+def test_caption_at_the_top_is_clipped_off() -> None:
+    """Không cắt thì chữ caption lọt vào hàng đầu của lưới.
+
+    Bảng 1 của ReWorld có hàng tiêu đề lẫn "Table 1 Pose conditioning...".
+    """
+    out = _split_regions_at_captions([_reg(44, 156)], [_b(70, 56, 541, 98)])
+    assert len(out) == 1
+    assert out[0].bbox.y0 == 98 and out[0].bbox.y1 == 156
+
+
+def test_caption_in_the_middle_splits_one_region_into_two() -> None:
+    """Vùng trùm lên HAI bảng: Bảng 6 và 7 của ReWorld ra một lưới 18 hàng."""
+    out = _split_regions_at_captions([_reg(360, 592)], [_b(70, 510, 541, 535)])
+    assert [(r.bbox.y0, r.bbox.y1) for r in out] == [(360, 510), (535, 592)]
+
+
+def test_region_without_caption_passes_through_unchanged() -> None:
+    out = _split_regions_at_captions([_reg(100, 300)], [_b(70, 600, 541, 620)])
+    assert len(out) == 1 and out[0].bbox.y1 == 300
+
+
+def test_caption_in_another_column_is_not_a_boundary() -> None:
+    out = _split_regions_at_captions([_reg(100, 300, x0=70, x1=290)],
+                                     [_b(320, 180, 540, 200)])
+    assert len(out) == 1 and out[0].bbox.y1 == 300
+
+
+def test_region_that_is_all_caption_is_dropped() -> None:
+    assert _split_regions_at_captions([_reg(100, 130)], [_b(70, 98, 541, 132)]) == []
+
+
+# --------------------------------------------------------------------------- #
+# Cỡ chữ của block
+# --------------------------------------------------------------------------- #
+
+
+def _raw(spans_by_line, page=0):
+    lines = []
+    for spans in spans_by_line:
+        lines.append({"bbox": [70, 100, 500, 112], "spans": spans})
+    block = {"type": "text", "bbox": [70, 100, 500, 112 * len(lines)], "lines": lines,
+             "number": 0}
+    return RawExtraction(page=page, size=Size(width=612.0, height=792.0), blocks=[block])
+
+
+def test_block_font_size_can_be_below_ten() -> None:
+    """Không có sàn 10pt.
+
+    Gieo max() bằng giá trị mặc định tạo ra một SÀN: mọi khối chữ nhỏ hơn thân
+    bài — caption, footnote, nhãn trong hình — đều báo về đúng 10.0, và mọi
+    chốt kiểu "nhỏ hơn thân bài" im lặng không bao giờ đúng.
+    """
+    small = raw_blocks_to_layout_blocks(
+        _raw([[{**span("Figure 1 Overview", 70, 200), "size": 8.97}]])
+    )
+    assert small[0].font_size == pytest.approx(8.97)
+
+
+def test_block_font_size_takes_the_largest_span() -> None:
+    blocks = raw_blocks_to_layout_blocks(
+        _raw([[{**span("A", 70, 90), "size": 8.0}, {**span("B", 95, 120), "size": 14.0}]])
+    )
+    assert blocks[0].font_size == pytest.approx(14.0)
 
 
 if __name__ == "__main__":
