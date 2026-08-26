@@ -1,22 +1,19 @@
-"""HTTP đồng bộ tối thiểu cho PDF -> Word.
+"""HTTP tối thiểu cho PDF -> Word: MỘT endpoint.
 
-    POST /convert           multipart "file" -> trả về DOCX ngay (đồng bộ)
-    POST /jobs              multipart "file" -> 202 + job_id (bất đồng bộ)
-    GET  /jobs/{id}         trạng thái job
-    GET  /jobs/{id}/result  tải DOCX khi xong
-    GET  /healthz           kiểm tra sống
-    GET  /                  form upload để thử bằng trình duyệt
+    POST /convert   multipart "file" -> lưu PDF vào đĩa, trả về DOCX
+    GET  /healthz   kiểm tra sống
+    GET  /          form upload để thử bằng trình duyệt
 
-Hai luồng cùng tồn tại có chủ đích. `/convert` gọn cho file nhỏ và cho `curl`
-một dòng; `/jobs` là thứ dùng được với tài liệu lớn, vì thời gian xử lý không
-còn nằm trong một request HTTP. Xem app/api/jobs.py.
+Cả PDF nhận được lẫn DOCX sinh ra đều được GIỮ LẠI trên đĩa, không xoá sau
+response. Đó là điểm khác so với một API chuyển đổi thông thường, và là thứ cần
+khi đang thử: mở thư mục ra là thấy đúng cặp vào/ra của từng lần chạy, đối chiếu
+được mà không phải chạy lại.
 
-ĐÂY LÀ BƯỚC 1, cố tình làm đồng bộ. Giới hạn phải nói rõ ngay từ đầu: một tài
-liệu 21 trang mất ~15 giây và ăn CPU liên tục, nên MỖI request đang giữ một
-thread suốt thời gian đó. Đủ để thử và demo; không đủ cho nhiều người dùng cùng
-lúc. Bước 2 (hàng đợi, xem docs/10-production.md §2) thay phần THÂN của route
-chứ không phải viết lại — đó là lý do hàm chuyển đổi được TIÊM VÀO chứ không
-import thẳng.
+Cố tình làm ĐỒNG BỘ. Mỗi request giữ một thread suốt thời gian xử lý (~20 giây
+cho tài liệu 21 trang), nên nó đủ để thử và demo chứ chưa đủ cho nhiều người
+dùng cùng lúc. Muốn qua ngưỡng đó thì tách "nhận việc" khỏi "làm việc" bằng hàng
+đợi (docs/10-production.md §2) — và đó là lý do hàm chuyển đổi được TIÊM VÀO chứ
+không import thẳng: khi ấy chỉ đổi thứ được tiêm, route không phải viết lại.
 
 Việc tiêm cũng giữ nguyên ranh giới kiến trúc: theo contract trong pyproject,
 `app.api` nằm DƯỚI `app.workers`, nên module này không được phép import worker.
@@ -30,31 +27,20 @@ thay vì tin phần mở rộng, và không bao giờ dùng tên file người d
 
 from __future__ import annotations
 
+import os
 import re
-import shutil
-import tempfile
 import unicodedata
+import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-# Import ở cấp module, KHÔNG trong hàm. FastAPI đọc annotation của route để
-# dựng schema; với `from __future__ import annotations` chúng là chuỗi, và
-# chuỗi "UploadFile" chỉ tra được nếu tên đó có trong namespace của module.
-# Đặt import trong hàm thì mọi route nhận file đều chết lúc đăng ký.
+# Import ở cấp module, KHÔNG trong hàm. FastAPI đọc annotation của route để dựng
+# schema; với `from __future__ import annotations` chúng là chuỗi, và chuỗi
+# "UploadFile" chỉ tra được nếu tên đó có trong namespace của module. Đặt import
+# trong hàm thì mọi route nhận file đều chết lúc đăng ký.
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
-from starlette.background import BackgroundTask
-
-from app.api.jobs import (
-    JOB_TTL_SECONDS,
-    MAX_STORED_JOBS,
-    InMemoryJobStore,
-    Job,
-    JobRunner,
-    JobStatus,
-    QueueFull,
-    new_job_id,
-)
+from fastapi.responses import FileResponse, HTMLResponse
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 """Trần kích thước upload. Chặn theo từng khối đọc được, không đợi đọc hết."""
@@ -69,6 +55,9 @@ PDF_MAGIC = b"%PDF-"
 MAGIC_SEARCH_WINDOW = 1024
 """Chữ ký "%PDF-" phải nằm trong 1024 byte đầu (theo đặc tả). Không neo ở đúng
 vị trí 0 vì file thật hay có vài byte rác phía trước."""
+
+DEFAULT_STORAGE_DIR = Path("tests/output_translated")
+STORAGE_DIR_ENV = "PDF2WORD_STORAGE_DIR"
 
 DOCX_MEDIA_TYPE = (
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -113,28 +102,46 @@ def looks_like_pdf(head: bytes) -> bool:
     return PDF_MAGIC in head[:MAGIC_SEARCH_WINDOW]
 
 
+def storage_dir_from_env() -> Path:
+    return Path(os.environ.get(STORAGE_DIR_ENV) or DEFAULT_STORAGE_DIR)
+
+
+def run_stem(original_name: str, now: datetime | None = None) -> str:
+    """Tên chung cho cặp file của MỘT lần chạy: "<thời điểm>-<mã>_<tên gốc>".
+
+    Thời gian đứng trước để thư mục tự sắp theo thứ tự chạy.
+
+    Mã ngẫu nhiên là BẮT BUỘC, không phải trang trí: mốc thời gian chỉ tới giây,
+    nên hai lần upload trong cùng một giây sẽ trùng tên và lần sau âm thầm xoá
+    kết quả lần trước — đúng thứ mình đang muốn giữ lại để đối chiếu. Chuyện này
+    không hiếm: chính test chống ghi đè đã rơi vào đúng một giây ngay lần chạy
+    đầu tiên.
+    """
+    ts = (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
+    return f"{ts}-{uuid.uuid4().hex[:4]}_{ascii_filename(original_name)}"
+
+
 def create_app(
     convert_fn: ConvertFn,
     *,
+    storage_dir: Path | str | None = None,
     max_upload_bytes: int = MAX_UPLOAD_BYTES,
     max_pages: int = MAX_PAGES,
-    runner: JobRunner | None = None,
-    store: InMemoryJobStore | None = None,
 ):
     """Dựng ứng dụng FastAPI quanh một hàm chuyển đổi được tiêm vào.
 
     `convert_fn` nhận (đường dẫn PDF, đường dẫn DOCX, max_pages=...) và trả về
     một ConversionResult.
 
-    `runner`/`store` tiêm được để đổi sang broker và cơ sở dữ liệu thật mà
-    không đụng route; mặc định là bản in-process (xem app/api/jobs.py).
+    `storage_dir` là nơi giữ cả PDF nhận được lẫn DOCX sinh ra. Mặc định lấy từ
+    biến môi trường PDF2WORD_STORAGE_DIR, rồi mới tới tests/output_translated.
     """
-    store = store or InMemoryJobStore()
-    runner = runner or JobRunner(convert_fn, store, max_pages=max_pages)
+    store = Path(storage_dir) if storage_dir else storage_dir_from_env()
+    store.mkdir(parents=True, exist_ok=True)
 
     app = FastAPI(
         title="PDF → Word",
-        description="Chuyển PDF sang Word. KHÔNG dịch.",
+        description="Upload PDF, nhận về DOCX. KHÔNG dịch.",
         version="0.1.0",
     )
 
@@ -145,29 +152,26 @@ def create_app(
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
         return _INDEX_HTML.format(
-            max_mb=max_upload_bytes // (1024 * 1024), max_pages=max_pages
+            max_mb=max_upload_bytes // (1024 * 1024),
+            max_pages=max_pages,
+            storage=store,
         )
 
-    # `def` chứ KHÔNG phải `async def`: việc chuyển đổi là CPU-bound và chạy
-    # hàng chục giây. Trong `async def` nó sẽ khoá event loop và làm chết cả
-    # những request chỉ gọi /healthz. Với `def`, FastAPI tự đẩy sang threadpool.
+    # `def` chứ KHÔNG phải `async def`: việc chuyển đổi là CPU-bound và chạy hàng
+    # chục giây. Trong `async def` nó sẽ khoá event loop và làm chết cả những
+    # request chỉ gọi /healthz. Với `def`, FastAPI tự đẩy sang threadpool.
     @app.post("/convert")
     def convert_endpoint(file: UploadFile = File(...)):
-        workdir = Path(tempfile.mkdtemp(prefix="pdf2word-"))
-        cleanup = BackgroundTask(shutil.rmtree, workdir, ignore_errors=True)
+        stem = run_stem(file.filename or "")
+        src = store / f"{stem}.pdf"
+        out = store / f"{stem}.docx"
 
+        _save_upload(file, src, max_upload_bytes)
         try:
-            src = workdir / "input.pdf"
-            _save_upload(file, src, max_upload_bytes)
-
-            stem = ascii_filename(file.filename or "", fallback="document")
-            out = workdir / f"{stem}.docx"
             result = convert_fn(src, out, max_pages=max_pages)
-        except HTTPException:
-            shutil.rmtree(workdir, ignore_errors=True)
-            raise
         except Exception as exc:  # noqa: BLE001
-            shutil.rmtree(workdir, ignore_errors=True)
+            # PDF nhận được vẫn GIỮ LẠI khi chuyển đổi hỏng — đó chính là lúc
+            # cần nó nhất để tìm nguyên nhân.
             raise _to_http_error(exc) from exc
 
         # Header chỉ ASCII. Số liệu tóm tắt để gọi từ script cũng đọc được mà
@@ -181,91 +185,12 @@ def create_app(
                 "X-Elements": str(result.elements),
                 "X-Warnings": str(len(result.issues)),
                 "X-Seconds": f"{result.seconds:.1f}",
-            },
-            background=cleanup,
-        )
-
-    # -- luồng bất đồng bộ ------------------------------------------------- #
-
-    @app.post("/jobs", status_code=202)
-    def submit_job(file: UploadFile = File(...)) -> JSONResponse:
-        _sweep()
-
-        workdir = Path(tempfile.mkdtemp(prefix="pdf2word-job-"))
-        try:
-            src = workdir / "input.pdf"
-            _save_upload(file, src, max_upload_bytes)
-
-            stem = ascii_filename(file.filename or "", fallback="document")
-            job = Job(id=new_job_id(), filename=f"{stem}.docx", workdir=workdir)
-            runner.submit(job, src, workdir / job.filename)
-        except HTTPException:
-            shutil.rmtree(workdir, ignore_errors=True)
-            raise
-        except QueueFull as exc:
-            shutil.rmtree(workdir, ignore_errors=True)
-            # 503 + Retry-After: nói cho client biết đây là quá tải TẠM THỜI và
-            # thử lại là hợp lệ. 500 sẽ bị hiểu là hỏng hẳn.
-            raise HTTPException(
-                status_code=503, detail=str(exc), headers={"Retry-After": "10"}
-            ) from exc
-        except Exception as exc:  # noqa: BLE001
-            shutil.rmtree(workdir, ignore_errors=True)
-            raise _to_http_error(exc) from exc
-
-        return JSONResponse(job.as_dict(), status_code=202)
-
-    @app.get("/jobs/{job_id}")
-    def job_status(job_id: str) -> JSONResponse:
-        job = _require_job(job_id)
-        # Job hỏng vẫn trả 200 kèm status="failed": bản thân việc TRA CỨU đã
-        # thành công. Mã lỗi thật nằm ở /result, nơi client thật sự đòi kết quả.
-        return JSONResponse(job.as_dict())
-
-    @app.get("/jobs/{job_id}/result")
-    def job_result(job_id: str):
-        job = _require_job(job_id)
-        if job.status is JobStatus.FAILED:
-            raise HTTPException(status_code=job.error_status, detail=job.error or "")
-        if job.status is not JobStatus.DONE or job.result_path is None:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Job chưa xong (status={job.status.value})",
-                headers={"Retry-After": "5"},
-            )
-        return FileResponse(
-            job.result_path,
-            media_type=DOCX_MEDIA_TYPE,
-            filename=job.filename,
-            headers={
-                "X-Pages": str(job.pages),
-                "X-Elements": str(job.elements),
-                "X-Warnings": str(job.warnings),
-                "X-Seconds": f"{job.seconds:.1f}",
+                "X-Saved-Pdf": src.name,
+                "X-Saved-Docx": out.name,
             },
         )
 
-    def _require_job(job_id: str) -> Job:
-        job = store.get(job_id)
-        if job is None:
-            # Không phân biệt "chưa từng tồn tại" với "đã hết hạn": phân biệt
-            # cho phép dò xem id nào từng có thật.
-            raise HTTPException(status_code=404, detail="Không có job này")
-        return job
-
-    def _sweep() -> None:
-        """Dọn job hết hạn. Chạy khi nhận job mới — không cần thread nền riêng,
-        và cũng không dọn khi hệ thống đang rảnh (lúc đó chẳng ai cần)."""
-        for job in store.prune(ttl=JOB_TTL_SECONDS, max_jobs=MAX_STORED_JOBS):
-            if job.workdir:
-                shutil.rmtree(job.workdir, ignore_errors=True)
-
-    @app.on_event("shutdown")
-    def _stop() -> None:
-        runner.shutdown()
-
-    app.state.job_store = store
-    app.state.job_runner = runner
+    app.state.storage_dir = store
     return app
 
 
@@ -274,28 +199,35 @@ def _save_upload(file, dest: Path, max_bytes: int) -> None:
 
     Đọc hết vào bộ nhớ rồi mới kiểm tra thì một request đủ lớn đã đủ giết tiến
     trình — chốt kích thước khi đó chỉ còn là trang trí.
+
+    File bị từ chối thì xoá đi: giữ lại rác không phải PDF chỉ làm thư mục lưu
+    trữ khó đọc, mà dễ đọc lại đúng là lý do duy nhất nó tồn tại.
     """
     total = 0
     head = b""
-    with dest.open("wb") as fh:
-        while True:
-            chunk = file.file.read(UPLOAD_CHUNK_BYTES)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"File vượt quá {max_bytes // (1024 * 1024)}MB",
-                )
-            if len(head) < MAGIC_SEARCH_WINDOW:
-                head += chunk[: MAGIC_SEARCH_WINDOW - len(head)]
-            fh.write(chunk)
+    try:
+        with dest.open("wb") as fh:
+            while True:
+                chunk = file.file.read(UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File vượt quá {max_bytes // (1024 * 1024)}MB",
+                    )
+                if len(head) < MAGIC_SEARCH_WINDOW:
+                    head += chunk[: MAGIC_SEARCH_WINDOW - len(head)]
+                fh.write(chunk)
 
-    if total == 0:
-        raise HTTPException(status_code=400, detail="File rỗng")
-    if not looks_like_pdf(head):
-        raise HTTPException(status_code=400, detail="Không phải file PDF")
+        if total == 0:
+            raise HTTPException(status_code=400, detail="File rỗng")
+        if not looks_like_pdf(head):
+            raise HTTPException(status_code=400, detail="Không phải file PDF")
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
 
 
 def _to_http_error(exc: Exception):
@@ -313,15 +245,16 @@ _INDEX_HTML = """<!doctype html>
 <html lang="vi"><meta charset="utf-8">
 <title>PDF → Word</title>
 <style>
- body{{font-family:system-ui,sans-serif;max-width:34rem;margin:4rem auto;padding:0 1rem}}
+ body{{font-family:system-ui,sans-serif;max-width:36rem;margin:4rem auto;padding:0 1rem}}
  form{{border:1px solid #ccc;border-radius:8px;padding:1.5rem}}
  button{{margin-top:1rem;padding:.5rem 1.2rem;font-size:1rem}}
- small{{color:#666}}
+ small{{color:#666}} code{{background:#f4f4f4;padding:.1rem .3rem;border-radius:3px}}
 </style>
 <h1>PDF → Word</h1>
 <form action="/convert" method="post" enctype="multipart/form-data">
   <input type="file" name="file" accept="application/pdf,.pdf" required>
   <button type="submit">Chuyển đổi</button>
-  <p><small>Tối đa {max_mb}MB, {max_pages} trang. Không dịch — chỉ chuyển định dạng.</small></p>
+  <p><small>Tối đa {max_mb}MB, {max_pages} trang. Không dịch — chỉ chuyển định dạng.<br>
+  Cả PDF gửi lên và DOCX sinh ra đều được lưu tại <code>{storage}</code></small></p>
 </form>
 """
