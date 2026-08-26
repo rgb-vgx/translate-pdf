@@ -1,0 +1,42 @@
+{
+  "How AI Assistance Affects Human Skill Development.pdf": {
+    "overall": 0.889,
+    "structural": 0.8883,
+    "layout": 0.6252,
+    "completeness": 1.0,
+    "rendering": 1.0,
+    "n_elements": 292,
+    "n_pages": 11,
+    "n_issues": 304
+  },
+  "NIPS-2017-attention-is-all-you-need-Paper.pdf": {
+    "overall": 0.9806,
+    "structural": 0.9525,
+    "layout": 0.9518,
+    "completeness": 1.0,
+    "rendering": 1.0,
+    "n_elements": 178,
+    "n_pages": 11,
+    "n_issues": 21
+  },
+  "Prime Agent A Self-Improving RLM Harness.pdf": {
+    "overall": 0.9857,
+    "structural": 0.9579,
+    "layout": 0.9712,
+    "completeness": 1.0,
+    "rendering": 1.0,
+    "n_elements": 355,
+    "n_pages": 16,
+    "n_issues": 26
+  },
+  "ReWorld An Interactive World Model with.pdf": {
+    "overall": 0.9705,
+    "structural": 0.9453,
+    "layout": 0.911,
+    "completeness": 1.0,
+    "rendering": 1.0,
+    "n_elements": 353,
+    "n_pages": 21,
+    "n_issues": 82
+  }
+}

@@ -67,7 +67,12 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "-q"
+# `-m "not slow"` mặc định: baseline chất lượng phải mở và phân tích PDF thật nên
+# chậm hơn phần còn lại của bộ test cộng lại. Chạy nó bằng `pytest -m slow`.
+addopts = "-q -m 'not slow'"
+markers = [
+    "slow: cần PDF thật trong tests/input, chạy riêng bằng `pytest -m slow`",
+]
 
 [tool.ruff]
 line-length = 100
