@@ -471,16 +471,23 @@ def raw_blocks_to_layout_blocks(raw: RawExtraction, *, include_images: bool = Tr
             continue
 
         # Text block
+        #
+        # Cỡ chữ phải lấy từ CHÍNH các span, không phải max với giá trị mặc
+        # định: gieo max bằng 10.0 tạo ra một SÀN 10pt, nên mọi khối chữ nhỏ
+        # hơn thân bài — caption, chú thích chân trang, nhãn trong hình — đều
+        # báo về đúng 10.0. Mọi chốt kiểu "nhỏ hơn thân bài" vì thế im lặng
+        # không bao giờ đúng.
         text_parts: list[str] = []
-        font_size = 10.0
+        sizes: list[float] = []
         font_family = ""
         line_height = 12.0
         for line in block.get("lines", []):
             for span in line.get("spans", []):
                 text_parts.append(span.get("text", ""))
-                font_size = max(font_size, span.get("size", 10.0))
+                sizes.append(float(span.get("size", 10.0) or 10.0))
                 font_family = span.get("font", font_family)
             text_parts.append("\n")
+        font_size = max(sizes) if sizes else 10.0
         text = "".join(text_parts).strip()
 
         if not text:
@@ -816,6 +823,11 @@ def _refine_front_matter(elements: dict) -> None:
 
 
 CAPTION_MAX_GAP_PT = 90.0
+
+CAPTION_WRONG_SIDE_PENALTY_PT = 60.0
+"""Phạt khi caption nằm trái quy ước (bảng: caption ở trên; hình: ở dưới).
+Đủ lớn để phía đúng quy ước luôn thắng khi có ứng viên ở cả hai phía, nhưng vẫn
+cho phép gắn khi chỉ có một phía."""
 """Caption cách hình/bảng xa hơn ngưỡng này thì không phải của nó."""
 
 
@@ -877,16 +889,27 @@ def _anchor_captions(elements: dict) -> None:
         want_table = text.startswith("table") or text.startswith("bảng")
         want_kind = ElementType.TABLE if want_table else ElementType.FIGURE
 
-        best, best_gap = None, CAPTION_MAX_GAP_PT
+        best, best_score = None, CAPTION_MAX_GAP_PT
         for t in targets:
             if t.page != cap.page or t.type is not want_kind:
                 continue
             if t.bbox.horizontal_overlap(cap.bbox) < 0.25:
                 continue
-            # table: caption ở TRÊN; figure: caption ở DƯỚI
-            gap = (t.bbox.y0 - cap.bbox.y1) if want_table else (cap.bbox.y0 - t.bbox.y1)
-            if -4.0 <= gap < best_gap:
-                best, best_gap = t, gap
+            # Quy ước LaTeX: caption của bảng ở TRÊN, của hình ở DƯỚI. Nhưng
+            # đó là quy ước chứ không phải luật — Prime Agent đặt caption bảng
+            # ở DƯỚI bảng. Bám cứng một chiều thì caption đó thành mồ côi dù
+            # bảng nằm ngay trên nó.
+            #
+            # Xét cả hai chiều, cộng phạt cho chiều trái quy ước để khi có ứng
+            # viên ở cả hai phía thì phía đúng quy ước vẫn thắng.
+            above = cap.bbox.y0 - t.bbox.y1   # target ở TRÊN caption
+            below = t.bbox.y0 - cap.bbox.y1   # target ở DƯỚI caption
+            expected, unexpected = (below, above) if want_table else (above, below)
+
+            for gap, penalty in ((expected, 0.0), (unexpected, CAPTION_WRONG_SIDE_PENALTY_PT)):
+                score = gap + penalty
+                if -4.0 <= gap and score < best_score:
+                    best, best_score = t, score
 
         if best is None:
             cap.issues.append(
@@ -1002,6 +1025,64 @@ def _mostly_inside_any(box: BBox, others: list[BBox]) -> bool:
         if inter is not None and inter.area / box.area >= TABLE_IN_FIGURE_MAX_OVERLAP:
             return True
     return False
+
+
+MIN_SPLIT_REGION_HEIGHT_PT = 18.0
+"""Mảnh còn lại sau khi cắt bỏ caption phải cao hơn ngưỡng này mới là bảng."""
+
+
+def _split_regions_at_captions(regions: list, captions: list[BBox]) -> list:
+    """Caption nằm trong vùng bảng là RANH GIỚI, không phải nội dung.
+
+    Một quy tắc chữa hai lỗi cùng lúc, vì cả hai đều là cùng một chuyện:
+
+      - caption ở MÉP vùng -> chữ của nó lọt vào hàng đầu của lưới. Bảng 1 và
+        Bảng 5 của ReWorld có hàng tiêu đề lẫn "Table 1 Pose conditioning..."
+        và "clips normalized to 32 frames...".
+      - caption ở GIỮA vùng -> vùng đang trùm lên HAI bảng. Bảng 6 và 7 của
+        ReWorld nằm sát nhau, ra thành một lưới 18 hàng vô nghĩa.
+
+    Cắt vùng tại mọi dải caption rồi giữ lại các mảnh đủ cao. Mảnh nào cũng đi
+    qua bộ kiểm tra lưới như thường, nên cắt sai vẫn bị loại ở đó.
+    """
+    from app.parsers.pdf.tables import TableRegion
+
+    out = []
+    for reg in regions:
+        cuts = sorted(
+            (
+                c
+                for c in captions
+                if c.y1 > reg.bbox.y0
+                and c.y0 < reg.bbox.y1
+                and reg.bbox.horizontal_overlap(c) >= 0.50
+            ),
+            key=lambda c: c.y0,
+        )
+        if not cuts:
+            out.append(reg)
+            continue
+
+        bands: list[tuple[float, float]] = []
+        y = reg.bbox.y0
+        for cap in cuts:
+            if cap.y0 - y >= MIN_SPLIT_REGION_HEIGHT_PT:
+                bands.append((y, cap.y0))
+            y = max(y, cap.y1)
+        if reg.bbox.y1 - y >= MIN_SPLIT_REGION_HEIGHT_PT:
+            bands.append((y, reg.bbox.y1))
+
+        for y0, y1 in bands:
+            out.append(
+                TableRegion(
+                    bbox=BBox(x0=reg.bbox.x0, y0=y0, x1=reg.bbox.x1, y1=y1),
+                    source=reg.source,
+                    hint_cols=reg.hint_cols,
+                    header_names=reg.header_names,
+                    vrules=list(reg.vrules),
+                )
+            )
+    return out
 
 
 CAPTION_TABLE_MAX_GAP_PT = 30.0
@@ -1784,13 +1865,19 @@ def build_ir(
         # Không loại thì nội dung ô vừa nằm trong TableElement vừa nằm trong
         # các paragraph rời — dịch hai lần và render đè lên nhau.
         figure_boxes = [b.bbox for b in blocks if b.kind == "figure"]
-        caption_boxes = [
-            b.bbox
+        all_captions = [
+            b
             for b in blocks
             if b.kind != "figure"
             and looks_like_caption(b.text.strip(), b.font_size, body_font_size)
-            and (TABLE_CAPTION_RE.match(b.text.strip())
-                 or TABLE_CAPTION_BARE_RE.match(b.text.strip()))
+        ]
+        # Chỉ caption BẢNG mới là bằng chứng "có bảng ở đây"; caption hình thì
+        # ngược lại. Nhưng cả hai đều là RANH GIỚI của vùng bảng.
+        caption_boxes = [
+            b.bbox
+            for b in all_captions
+            if TABLE_CAPTION_RE.match(b.text.strip())
+            or TABLE_CAPTION_BARE_RE.match(b.text.strip())
         ]
         regions = [
             r
@@ -1798,6 +1885,7 @@ def build_ir(
             if not _mostly_inside_any(r.bbox, figure_boxes)
             or _has_adjacent_caption(r.bbox, caption_boxes)
         ]
+        regions = _split_regions_at_captions(regions, [b.bbox for b in all_captions])
         # Caption "Table N" chưa có bảng nào bên cạnh là dấu hiệu của bảng
         # KHÔNG KẺ — thứ mà cả hai nguồn kia đều mù.
         regions += _regions_from_captions(
