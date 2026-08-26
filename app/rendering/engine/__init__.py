@@ -46,6 +46,7 @@ class ColumnFlowLayoutEngine:
         issues: list[Issue] = []
         plan_pages: list[dict] = []
         all_ids: list[str] = []
+        skipped_ids: list[str] = []
         strategy_per_page: dict[int, str] = {}
         extra_pages: list[int] = []
 
@@ -60,12 +61,19 @@ class ColumnFlowLayoutEngine:
             flow_items: list[FlowItem] = []
             for elem in page_elements:
                 item = self._element_to_flow_item(elem)
-                if item is not None:
-                    flow_items.append(item)
-                    all_ids.append(elem.id)
+                if item is None:
+                    # Bỏ qua CÓ CHỦ ĐÍCH — phải khai báo, nếu không
+                    # completeness check của tầng validation sẽ coi là mất nội
+                    # dung. Xem LayoutPlan.skipped_ids.
+                    skipped_ids.append(elem.id)
+                    continue
+                flow_items.append(item)
+                all_ids.append(elem.id)
 
             if not flow_items:
-                plan_pages.append({"columns": [], "items": []})
+                # "page" phải luôn có mặt: validator định vị lỗi theo số trang,
+                # và một dict không mang số trang thì lỗi trên nó vô danh.
+                plan_pages.append({"page": page.number, "columns": []})
                 continue
 
             # Estimate growth
@@ -126,6 +134,7 @@ class ColumnFlowLayoutEngine:
         return LayoutPlan(
             pages=plan_pages,
             item_ids=all_ids,
+            skipped_ids=skipped_ids,
             strategy_per_page=strategy_per_page,
             extra_pages=extra_pages,
             issues=issues,

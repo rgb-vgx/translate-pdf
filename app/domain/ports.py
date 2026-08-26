@@ -260,6 +260,14 @@ class LayoutPlan(BaseModel):
 
     pages: list[dict] = Field(default_factory=list)
     item_ids: list[str] = Field(default_factory=list)
+    #: Element mà layout engine CỐ Ý không cho tham gia flow: header/footer/số
+    #: trang (renderer vẽ lại tại vị trí gốc) và element không có text.
+    #:
+    #: Ghi ra đây thay vì để validator tự suy luận. Nếu validator phải đoán quy
+    #: tắc loại trừ của engine thì hai bên sẽ trôi khỏi nhau, và completeness
+    #: check — thứ đắt giá nhất của tầng validation — sẽ báo động giả cho đến
+    #: khi không ai còn tin nó nữa.
+    skipped_ids: list[str] = Field(default_factory=list)
     strategy_per_page: dict[int, str] = Field(default_factory=dict)
     extra_pages: list[int] = Field(default_factory=list)
     issues: list[Issue] = Field(default_factory=list)
@@ -305,6 +313,11 @@ class QualityScore(BaseModel):
     per_page: dict[int, float] = Field(default_factory=dict)
     worst_pages: list[int] = Field(default_factory=list)
     blocking_issues: list[Issue] = Field(default_factory=list)
+    #: Tên các tín hiệu KHÔNG đo được ở lần chạy này (LaBSE, SSIM, ...). Trọng
+    #: số của chúng được chia lại cho các tín hiệu còn đo được, thay vì gán 1.0.
+    #: Gán 1.0 cho thứ chưa đo là làm điểm đẹp giả, và điểm giả còn tệ hơn không
+    #: có điểm: nó khiến người ta thôi kiểm tra.
+    not_measured: list[str] = Field(default_factory=list)
 
     @property
     def verdict(self) -> str:
