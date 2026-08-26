@@ -27,6 +27,7 @@ from app.domain.ir.models import (  # noqa: E402
     TextElement,
 )
 from app.rendering.docx import export_docx  # noqa: E402
+from app.rendering.docx.exporter import docx_font_name  # noqa: E402
 from tests.golden.from_docx import extract_labels, score_ir  # noqa: E402
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -85,6 +86,135 @@ def make_ir() -> DocumentIR:
         elements=els,
         target_lang="vi",
     )
+
+
+# --------------------------------------------------------------------------- #
+# Định dạng: font, cỡ chữ, lề, thụt lề, căn giữa
+#
+# Không chép những thứ này thì Word rơi hết về mặc định của template (Calibri
+# 11pt, lề 1 inch) bất kể bản gốc dùng gì — bản Word không thiếu chữ nào nhưng
+# nhìn không giống bản PDF chút nào.
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("raw", "want"),
+    [
+        ("SFRM1000", "Times New Roman"),
+        ("NimbusRomNo9L-Regu", "Times New Roman"),
+        ("CMR10", "Times New Roman"),
+        ("LinLibertineT", "Times New Roman"),
+        ("TeXGyrePagella-Bold", "Palatino Linotype"),
+        ("ABCDEF+Calibri,Bold", "Calibri"),
+        ("Menlo-Bold", "Consolas"),
+        ("Arial", "Arial"),
+    ],
+)
+def test_pdf_font_names_map_to_fonts_word_actually_has(raw: str, want: str) -> None:
+    """Tên trong PDF hầu hết là tên nội bộ của bộ chữ LaTeX. Chép thẳng thì máy
+    người đọc không có font đó và Word tự thay bằng một font tuỳ ý."""
+    assert docx_font_name(raw) == want
+
+
+def test_monospace_flag_wins_over_the_name() -> None:
+    assert docx_font_name("SFRM1000", monospace=True) == "Consolas"
+
+
+def test_unknown_font_is_not_forced() -> None:
+    assert docx_font_name(None) is None
+
+
+def _layout_ir(elements: dict, page=(612.0, 792.0)) -> DocumentIR:
+    return DocumentIR(
+        meta=DocumentMeta(source_filename="a.pdf", n_pages=1),
+        profile=DocumentProfile(primary=PrimaryClass.ACADEMIC_PDF),
+        pages=[PageIR(number=0, size=Size(width=page[0], height=page[1]),
+                      element_ids=list(elements))],
+        elements=elements,
+    )
+
+
+def _para(eid, text, x0, x1, y0, *, order=0, style=None):
+    return TextElement(
+        id=eid, type=ElementType.PARAGRAPH, page=0,
+        bbox=BBox(x0=x0, y0=y0, x1=x1, y1=y0 + 14), reading_order=order,
+        content=[InlineText(text=text, style=style)], source_ref=_src(),
+    )
+
+
+def test_font_and_size_reach_the_output(tmp_path: Path) -> None:
+    import docx
+
+    st = TextStyle(raw_font_name="NimbusRomNo9L-Regu", size=14.0, bold=True)
+    ir = _layout_ir({"p": _para("p", "Điều lệ", 72, 400, 100, style=st)})
+    out = export_docx(ir, tmp_path / "a.docx")
+    run = docx.Document(out).paragraphs[0].runs[0]
+    assert run.font.name == "Times New Roman"
+    assert run.font.size.pt == 14.0
+    assert run.bold is True
+
+
+def test_absurd_font_size_is_ignored(tmp_path: Path) -> None:
+    """PDF hỏng khai cỡ nhỏ xíu hoặc hàng nghìn point, và Word từ chối mở file.
+
+    Cỡ <= 0 thì chính IR đã chặn, nên ở đây chỉ còn hai đầu còn lại.
+    """
+    import docx
+
+    ir = _layout_ir({
+        "a": _para("a", "x", 72, 400, 100, order=0, style=TextStyle(size=0.4)),
+        "b": _para("b", "y", 72, 400, 200, order=1, style=TextStyle(size=5000.0)),
+    })
+    out = export_docx(ir, tmp_path / "a.docx")
+    for para in docx.Document(out).paragraphs[:2]:
+        assert para.runs[0].font.size is None
+
+
+def test_page_size_and_margins_come_from_the_document(tmp_path: Path) -> None:
+    import docx
+
+    ir = _layout_ir({"p": _para("p", "x", 90, 500, 120)})
+    sec = docx.Document(export_docx(ir, tmp_path / "a.docx")).sections[0]
+    assert sec.page_width.pt == pytest.approx(612.0, abs=1)
+    assert sec.left_margin.pt == pytest.approx(90.0, abs=1)
+    assert sec.right_margin.pt == pytest.approx(112.0, abs=1)
+
+
+def test_centered_line_is_centered(tmp_path: Path) -> None:
+    """Dòng hẹp, tâm trùng tâm TRANG."""
+    import docx
+
+    ir = _layout_ir({
+        "wide": _para("wide", "thân bài", 40, 570, 300, order=1),
+        "mid": _para("mid", "ĐIỀU LỆ", 251, 365, 100, order=0),
+    })
+    paras = docx.Document(export_docx(ir, tmp_path / "a.docx")).paragraphs
+    assert paras[0].alignment is not None and "CENTER" in paras[0].alignment.name
+
+
+def test_wide_line_near_page_centre_is_not_centered(tmp_path: Path) -> None:
+    """Trường hợp thật: bảng hai cột không kẻ, dòng rộng 77% khung chữ mà tâm
+    lệch chỉ 13pt — trùng hợp thuần tuý. Ngưỡng rộng thì cả bảng bị căn giữa."""
+    import docx
+
+    ir = _layout_ir({
+        "row": _para("row", "Ông Trương Quốc Long   Điều hành", 103.8, 534.7, 100, order=0),
+        "edge": _para("edge", "lề", 40, 598, 300, order=1),
+    })
+    paras = docx.Document(export_docx(ir, tmp_path / "a.docx")).paragraphs
+    assert paras[0].alignment is None or "CENTER" not in paras[0].alignment.name
+
+
+def test_indent_is_measured_from_the_text_frame(tmp_path: Path) -> None:
+    import docx
+
+    ir = _layout_ir({
+        "flush": _para("flush", "sát lề", 72, 500, 100, order=0),
+        "in": _para("in", "thụt vào", 140, 500, 200, order=1),
+    })
+    paras = docx.Document(export_docx(ir, tmp_path / "a.docx")).paragraphs
+    assert paras[0].paragraph_format.left_indent is None
+    assert paras[1].paragraph_format.left_indent.pt == pytest.approx(68.0, abs=1)
 
 
 def _read(path: Path):
