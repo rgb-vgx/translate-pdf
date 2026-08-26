@@ -46,13 +46,12 @@
 | [app/parsers/builder.py](app/parsers/builder.py) | Dựng Document IR từ raw extraction | [tests/test_builder_text.py](tests/test_builder_text.py) |
 | [app/rendering/docx/](app/rendering/docx/) | IR → DOCX | [tests/test_docx_export.py](tests/test_docx_export.py) |
 | [app/workers/pdf2word.py](app/workers/pdf2word.py) | **PDF → Word**, không qua bước dịch | [tests/test_pdf2word.py](tests/test_pdf2word.py) |
-| [app/api/service.py](app/api/service.py) | HTTP: upload PDF → tải DOCX | [tests/test_api.py](tests/test_api.py) |
-| [app/api/jobs.py](app/api/jobs.py) | Hàng đợi job in-process, có trần và TTL | [tests/test_jobs.py](tests/test_jobs.py) |
+| [app/api/service.py](app/api/service.py) | HTTP: upload PDF → lưu local → tải DOCX | [tests/test_api.py](tests/test_api.py) |
 
 ```bash
 python -m venv .venv
 .venv/Scripts/pip install -e ".[parsers,docx,api,dev]"
-pytest                    # 318 test
+pytest                    # 313 test
 lint-imports              # 7 contract kiến trúc
 ```
 
@@ -69,55 +68,43 @@ Mở <http://127.0.0.1:8000> có sẵn form upload để thử. Gọi từ scrip
 
 ```bash
 curl -D- -o out.docx -F "file=@tai-lieu.pdf" http://127.0.0.1:8000/convert
-#   200 + file DOCX, kèm header X-Pages / X-Elements / X-Warnings / X-Seconds
-#   400  không phải PDF, hoặc file rỗng
-#   413  vượt 50MB
-#   422  vượt 200 trang
 ```
 
-### Tài liệu lớn: nộp việc rồi hỏi kết quả
-
-`/convert` giữ nguyên request HTTP suốt thời gian xử lý, nên tài liệu lớn sẽ
-đụng timeout của proxy hoặc trình duyệt. Luồng job tách "nhận việc" khỏi "làm
-việc":
-
-```bash
-JOB=$(curl -s -X POST -F "file=@tai-lieu.pdf" localhost:8000/jobs | jq -r .job_id)
-curl -s localhost:8000/jobs/$JOB          # {"status":"running"} → {"status":"done", ...}
-curl -o out.docx localhost:8000/jobs/$JOB/result
+```
+HTTP/1.1 200 OK
+x-pages: 11        x-elements: 178      x-warnings: 0     x-seconds: 3.7
+x-saved-pdf:  20260826-223807-ad9e_NIPS-2017-attention-is-all-you-need-Paper.pdf
+x-saved-docx: 20260826-223807-ad9e_NIPS-2017-attention-is-all-you-need-Paper.docx
 ```
 
-Đo thật trên tài liệu 21 trang: **nhận việc 145ms** cho job chạy 19.9 giây.
+**Cả PDF gửi lên và DOCX sinh ra đều được giữ lại** trong
+`tests/output_translated/` (đổi bằng biến môi trường `PDF2WORD_STORAGE_DIR`).
+Mở thư mục ra là thấy đúng cặp vào/ra của từng lần chạy, đối chiếu được mà
+không phải chạy lại. Tên file có mốc thời gian và một mã ngẫu nhiên nên upload
+cùng một file nhiều lần không đè lên nhau.
 
 | | |
 |---|---|
-| `POST /convert` | multipart `file` → trả về DOCX ngay (đồng bộ) |
-| `POST /jobs` | multipart `file` → `202` + `job_id` |
-| `GET /jobs/{id}` | trạng thái: `queued` / `running` / `done` / `failed` |
-| `GET /jobs/{id}/result` | DOCX khi xong; `409` + `Retry-After` khi chưa |
+| `POST /convert` | multipart `file` → trả về DOCX |
 | `GET /healthz` | kiểm tra sống |
 | `GET /` | form upload |
 
-**Hàng đợi chạy trong chính tiến trình web.** Ba giới hạn phải biết trước khi
-dùng thật, vì đều là thứ người ta hay giả định là đã có:
+| mã | khi nào |
+|---|---|
+| `400` | không phải PDF (kiểm chữ ký, không tin phần mở rộng), hoặc file rỗng |
+| `413` | vượt 50MB |
+| `422` | vượt 200 trang |
 
-- job **không bền** — khởi động lại là mất sạch, không việc nào được làm lại;
-- **không scale ra nhiều tiến trình** — mỗi worker uvicorn có hàng đợi riêng,
-  job nộp ở tiến trình này không tra được ở tiến trình kia;
-- kết quả nằm trên **đĩa cục bộ**, dọn theo TTL 1 giờ.
-
-Đủ cho một máy, một tiến trình. Qua ngưỡng đó thì thay `JobRunner` bằng broker
-thật và `InMemoryJobStore` bằng bảng Postgres ([docs/10 §2, §3](docs/10-production.md)) —
-**route không đổi**, vì cả hai nằm sau interface và được tiêm vào ở
-[app/asgi.py](app/asgi.py). Đó cũng là thứ giữ contract kiến trúc: `app.api`
-nằm **dưới** `app.workers` nên tầng HTTP không được tự gọi việc nặng.
-
-Hàng đợi **có trần** (`503` + `Retry-After` khi đầy). Hàng đợi không giới hạn
-không phải là chịu tải tốt — nó chỉ dời chỗ hỏng từ lúc nộp sang lúc hết RAM.
+**Đồng bộ, có chủ đích.** Mỗi request giữ một thread suốt thời gian xử lý (~20
+giây cho tài liệu 21 trang), nên nó đủ để thử và demo chứ chưa đủ cho nhiều
+người dùng cùng lúc. Hàm chuyển đổi được **tiêm vào** ở [app/asgi.py](app/asgi.py),
+nên khi cần hàng đợi ([docs/10 §2](docs/10-production.md)) thì chỉ đổi thứ được
+tiêm, route không phải viết lại. Đó cũng là thứ giữ contract kiến trúc:
+`app.api` nằm **dưới** `app.workers` nên tầng HTTP không được tự gọi việc nặng.
 
 PDF là đầu vào không tin cậy, nên [app/api/service.py](app/api/service.py) chặn
-kích thước theo từng khối đọc, kiểm chữ ký `%PDF-` thay vì tin phần mở rộng, và
-không bao giờ dùng tên file người dùng gửi lên để dựng đường dẫn ghi.
+kích thước theo từng khối đọc, kiểm chữ ký `%PDF-`, và không bao giờ dùng tên
+file người dùng gửi lên để dựng đường dẫn ghi.
 
 ## Hai đường ra, dùng chung khâu hiểu tài liệu
 
