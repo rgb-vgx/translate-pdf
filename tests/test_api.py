@@ -189,6 +189,22 @@ def test_vietnamese_filename_survives_as_ascii(client: TestClient) -> None:
     assert "tai_lieu_quan_trong" in r.headers["content-disposition"]
 
 
+def test_stroke_letters_survive_transliteration() -> None:
+    """Đ/đ là chữ Việt DUY NHẤT mà NFKD không tách được — nó là nét gạch xuyên
+    chứ không phải dấu tổ hợp, nên nó BIẾN MẤT thay vì thành "D".
+
+    Hậu quả thấy ngay trên tên file thật: "Điều lệ HSL 2026" ra "ieu_le_HSL_2026".
+    """
+    assert ascii_filename("Điều lệ HSL 2026.pdf") == "Dieu_le_HSL_2026"
+    assert ascii_filename("Đội tuyển Đà Nẵng.pdf") == "Doi_tuyen_Da_Nang"
+    assert ascii_filename("điều lệ.pdf") == "dieu_le"
+
+
+def test_other_diacritics_keep_their_base_letter() -> None:
+    assert ascii_filename("Sơn Tùng.pdf") == "Son_Tung"
+    assert ascii_filename("Zażółć gęślą.pdf") == "Zazolc_gesla"
+
+
 def test_empty_filename_gets_a_fallback() -> None:
     assert ascii_filename("") == "document"
     assert ascii_filename("...") == "document"

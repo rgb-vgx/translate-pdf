@@ -65,6 +65,22 @@ DOCX_MEDIA_TYPE = (
 
 _UNSAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 
+_STROKE_LETTERS = str.maketrans({
+    "Đ": "D", "đ": "d",   # Đ đ — tiếng Việt
+    "Ø": "O", "ø": "o",   # Ø ø
+    "Ł": "L", "ł": "l",   # Ł ł
+    "Æ": "AE", "æ": "ae",
+    "Ð": "D", "ð": "d",   # Ð ð
+    "Þ": "TH", "þ": "th",
+    "ß": "ss",
+})
+"""Chữ cái có NÉT GẠCH XUYÊN, phải thay bằng tay trước khi chuẩn hoá.
+
+NFKD tách được dấu phụ TỔ HỢP (ê -> e + ^) nhưng nét gạch là một phần của chính
+glyph, không tách ra được. Với tiếng Việt, Đ/đ là chữ DUY NHẤT rơi vào diện này
+— và nó biến mất hoàn toàn: "Điều lệ" ra "ieu le", mất luôn chữ đầu của từ đầu
+tiên trong tên file."""
+
 
 class ConversionResult(Protocol):
     """Thứ mà hàm chuyển đổi trả về. Chỉ khai báo phần mà HTTP layer thật sự
@@ -91,6 +107,7 @@ def ascii_filename(name: str, fallback: str = "document") -> str:
     """
     stem = Path(name or "").name
     stem = Path(stem).stem or fallback
+    stem = stem.translate(_STROKE_LETTERS)
     stem = unicodedata.normalize("NFKD", stem).encode("ascii", "ignore").decode()
     stem = _UNSAFE_NAME.sub("_", stem).strip("._-")
     return (stem or fallback)[:80]
