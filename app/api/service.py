@@ -1,8 +1,15 @@
 """HTTP đồng bộ tối thiểu cho PDF -> Word.
 
-    POST /convert   multipart "file" -> trả về DOCX
-    GET  /healthz   kiểm tra sống
-    GET  /          form upload để thử bằng trình duyệt
+    POST /convert           multipart "file" -> trả về DOCX ngay (đồng bộ)
+    POST /jobs              multipart "file" -> 202 + job_id (bất đồng bộ)
+    GET  /jobs/{id}         trạng thái job
+    GET  /jobs/{id}/result  tải DOCX khi xong
+    GET  /healthz           kiểm tra sống
+    GET  /                  form upload để thử bằng trình duyệt
+
+Hai luồng cùng tồn tại có chủ đích. `/convert` gọn cho file nhỏ và cho `curl`
+một dòng; `/jobs` là thứ dùng được với tài liệu lớn, vì thời gian xử lý không
+còn nằm trong một request HTTP. Xem app/api/jobs.py.
 
 ĐÂY LÀ BƯỚC 1, cố tình làm đồng bộ. Giới hạn phải nói rõ ngay từ đầu: một tài
 liệu 21 trang mất ~15 giây và ăn CPU liên tục, nên MỖI request đang giữ một
@@ -35,8 +42,19 @@ from typing import Any, Callable, Protocol
 # chuỗi "UploadFile" chỉ tra được nếu tên đó có trong namespace của module.
 # Đặt import trong hàm thì mọi route nhận file đều chết lúc đăng ký.
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.background import BackgroundTask
+
+from app.api.jobs import (
+    JOB_TTL_SECONDS,
+    MAX_STORED_JOBS,
+    InMemoryJobStore,
+    Job,
+    JobRunner,
+    JobStatus,
+    QueueFull,
+    new_job_id,
+)
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 """Trần kích thước upload. Chặn theo từng khối đọc được, không đợi đọc hết."""
@@ -51,6 +69,10 @@ PDF_MAGIC = b"%PDF-"
 MAGIC_SEARCH_WINDOW = 1024
 """Chữ ký "%PDF-" phải nằm trong 1024 byte đầu (theo đặc tả). Không neo ở đúng
 vị trí 0 vì file thật hay có vài byte rác phía trước."""
+
+DOCX_MEDIA_TYPE = (
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+)
 
 _UNSAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -96,13 +118,20 @@ def create_app(
     *,
     max_upload_bytes: int = MAX_UPLOAD_BYTES,
     max_pages: int = MAX_PAGES,
+    runner: JobRunner | None = None,
+    store: InMemoryJobStore | None = None,
 ):
     """Dựng ứng dụng FastAPI quanh một hàm chuyển đổi được tiêm vào.
 
     `convert_fn` nhận (đường dẫn PDF, đường dẫn DOCX, max_pages=...) và trả về
-    một ConversionResult. Bước 2 chỉ cần thay hàm này bằng hàm đẩy job vào hàng
-    đợi.
+    một ConversionResult.
+
+    `runner`/`store` tiêm được để đổi sang broker và cơ sở dữ liệu thật mà
+    không đụng route; mặc định là bản in-process (xem app/api/jobs.py).
     """
+    store = store or InMemoryJobStore()
+    runner = runner or JobRunner(convert_fn, store, max_pages=max_pages)
+
     app = FastAPI(
         title="PDF → Word",
         description="Chuyển PDF sang Word. KHÔNG dịch.",
@@ -145,9 +174,7 @@ def create_app(
         # không phải mở file ra.
         return FileResponse(
             out,
-            media_type=(
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-            ),
+            media_type=DOCX_MEDIA_TYPE,
             filename=out.name,
             headers={
                 "X-Pages": str(result.pages),
@@ -158,6 +185,87 @@ def create_app(
             background=cleanup,
         )
 
+    # -- luồng bất đồng bộ ------------------------------------------------- #
+
+    @app.post("/jobs", status_code=202)
+    def submit_job(file: UploadFile = File(...)) -> JSONResponse:
+        _sweep()
+
+        workdir = Path(tempfile.mkdtemp(prefix="pdf2word-job-"))
+        try:
+            src = workdir / "input.pdf"
+            _save_upload(file, src, max_upload_bytes)
+
+            stem = ascii_filename(file.filename or "", fallback="document")
+            job = Job(id=new_job_id(), filename=f"{stem}.docx", workdir=workdir)
+            runner.submit(job, src, workdir / job.filename)
+        except HTTPException:
+            shutil.rmtree(workdir, ignore_errors=True)
+            raise
+        except QueueFull as exc:
+            shutil.rmtree(workdir, ignore_errors=True)
+            # 503 + Retry-After: nói cho client biết đây là quá tải TẠM THỜI và
+            # thử lại là hợp lệ. 500 sẽ bị hiểu là hỏng hẳn.
+            raise HTTPException(
+                status_code=503, detail=str(exc), headers={"Retry-After": "10"}
+            ) from exc
+        except Exception as exc:  # noqa: BLE001
+            shutil.rmtree(workdir, ignore_errors=True)
+            raise _to_http_error(exc) from exc
+
+        return JSONResponse(job.as_dict(), status_code=202)
+
+    @app.get("/jobs/{job_id}")
+    def job_status(job_id: str) -> JSONResponse:
+        job = _require_job(job_id)
+        # Job hỏng vẫn trả 200 kèm status="failed": bản thân việc TRA CỨU đã
+        # thành công. Mã lỗi thật nằm ở /result, nơi client thật sự đòi kết quả.
+        return JSONResponse(job.as_dict())
+
+    @app.get("/jobs/{job_id}/result")
+    def job_result(job_id: str):
+        job = _require_job(job_id)
+        if job.status is JobStatus.FAILED:
+            raise HTTPException(status_code=job.error_status, detail=job.error or "")
+        if job.status is not JobStatus.DONE or job.result_path is None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Job chưa xong (status={job.status.value})",
+                headers={"Retry-After": "5"},
+            )
+        return FileResponse(
+            job.result_path,
+            media_type=DOCX_MEDIA_TYPE,
+            filename=job.filename,
+            headers={
+                "X-Pages": str(job.pages),
+                "X-Elements": str(job.elements),
+                "X-Warnings": str(job.warnings),
+                "X-Seconds": f"{job.seconds:.1f}",
+            },
+        )
+
+    def _require_job(job_id: str) -> Job:
+        job = store.get(job_id)
+        if job is None:
+            # Không phân biệt "chưa từng tồn tại" với "đã hết hạn": phân biệt
+            # cho phép dò xem id nào từng có thật.
+            raise HTTPException(status_code=404, detail="Không có job này")
+        return job
+
+    def _sweep() -> None:
+        """Dọn job hết hạn. Chạy khi nhận job mới — không cần thread nền riêng,
+        và cũng không dọn khi hệ thống đang rảnh (lúc đó chẳng ai cần)."""
+        for job in store.prune(ttl=JOB_TTL_SECONDS, max_jobs=MAX_STORED_JOBS):
+            if job.workdir:
+                shutil.rmtree(job.workdir, ignore_errors=True)
+
+    @app.on_event("shutdown")
+    def _stop() -> None:
+        runner.shutdown()
+
+    app.state.job_store = store
+    app.state.job_runner = runner
     return app
 
 
