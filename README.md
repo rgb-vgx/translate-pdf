@@ -49,7 +49,7 @@
 
 ```bash
 python -m venv .venv && .venv/Scripts/pip install -e ".[dev]"
-pytest                    # 274 test
+pytest                    # 284 test
 lint-imports              # 7 contract kiến trúc
 ```
 
@@ -80,18 +80,25 @@ python tools/benchmark_pdf2word.py            # toàn bộ tests/input/
 Độ đầy đủ tách làm HAI phép đo, vì hai bước hỏng theo hai kiểu khác nhau và
 gộp lại thì biết có lỗi mà không biết sửa ở đâu:
 
-| tài liệu | pdf → ir | ir → docx | hình | bảng | caption mồ côi | heading F1 |
-|---|---|---|---|---|---|---|
-| How AI Assistance (11tr) | 99.8% | 100% | 11 | **1/1** | 0 | 0.81 |
-| NIPS 2017 Attention (11tr) | 99.7% | 100% | 3 | **3/3** | 0 | 0.96 |
-| Prime Agent (16tr) | 99.9% | 100% | 13 | **1/1** | 0 | 0.95 |
-| ReWorld (16tr) | 99.9% | 100% | 55 | **7/7** | 0 | 0.96 |
+| tài liệu | pdf → ir | ir → docx | hình | bảng | tham khảo | caption mồ côi | heading F1 |
+|---|---|---|---|---|---|---|---|
+| How AI Assistance (11tr) | 99.8% | 100% | 11 | **1/1** | **36/36** | 0 | 0.81 |
+| NIPS 2017 Attention (11tr) | 99.7% | 100% | 3 | **3/3** | **32/32** | 0 | 0.96 |
+| Prime Agent (16tr) | 99.9% | 100% | 13 | **1/1** | **45/45** | 0 | 0.95 |
+| ReWorld (16tr) | 99.9% | 100% | 55 | **7/7** | **48/48** | 0 | 0.96 |
 
-Số bảng so với số hiệu "Table N" cao nhất mà **chính tài liệu đó** dùng — nhãn
-miễn phí và đáng tin, vì tác giả tự đánh số bảng của mình. Caption mồ côi là
-caption không gắn được vào hình/bảng nào, tức là hình hoặc bảng đó đã mất.
-Cả hai chốt này chạy như test trên file thật, xem
-[tests/test_pdf2word.py](tests/test_pdf2word.py).
+Bốn cột in đậm đều dùng nhãn **của chính tài liệu**, không cần nhãn ngoài, và
+đều chạy như test trên file thật ([tests/test_pdf2word.py](tests/test_pdf2word.py)):
+
+| bất biến | vì sao đáng tin | bắt được gì |
+|---|---|---|
+| số bảng = số hiệu "Table N" cao nhất | tác giả tự đánh số bảng của mình | bảng thành đoạn văn rời, hoặc khối chữ thành lưới |
+| tham khảo đánh số liên tục 1..N | như trên | hai mục dính làm một — chữ vẫn đủ nên không dấu vết nào khác |
+| mọi "Figure N" được nhắc tới đều có caption | như trên | caption trôi thành đoạn văn: độ phủ từ vẫn 100% |
+| không caption mồ côi | caption luôn thuộc về một thứ | hình hoặc bảng đã mất |
+
+Bốn thứ này bổ cho phép đo độ phủ từ, vì chúng bắt đúng loại hỏng mà độ phủ
+KHÔNG thấy: chữ còn nguyên nhưng cấu trúc mang nó thì mất.
 
 Heading F1 chấm theo nhãn trích từ bản DOCX thương mại — bản đó gán cả caption
 hình và dòng tác giả thành heading, nên 0.81 ở dòng đầu là chênh lệch quy ước
