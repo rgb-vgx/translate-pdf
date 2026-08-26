@@ -1,8 +1,21 @@
-"""Table extractor — ghép hai nguồn để lấy cái tốt nhất của mỗi bên.
+"""Table extractor — ghép ba nguồn tìm VÙNG, chung một bộ dựng lưới.
 
-    pymupdf.find_tables()   ->  VÙNG bảng (tìm được 3/3 trên bài NIPS 2017,
-                                hơn cả Solid Converter vốn chỉ thấy 2)
+    pymupdf.find_tables()   ->  bảng có lưới
+    đường kẻ ngang          ->  bảng booktabs (LaTeX không kẻ dọc bao giờ)
+    caption "Table N"       ->  bảng KHÔNG KẺ, thứ hai nguồn trên đều mù
     dựng lưới tại chỗ       ->  HÀNG / CỘT / NỘI DUNG Ô
+
+Thêm nguồn KHÔNG nới lỏng chốt nào: cả ba đi qua cùng _looks_like_grid().
+
+KHÔNG dùng `import pymupdf.layout`. Nó bật model ONNX cho find_tables() ở phạm
+vi TOÀN TIẾN TRÌNH — một import ở bất kỳ đâu cũng đổi hành vi của mọi lần gọi
+sau đó, kể cả trong test. Đo trên corpus sau khi ba nguồn trên đã đủ:
+
+    không layout   NIPS 3/3, ReWorld 7/7   Prime Agent  5.5s, ReWorld 15s
+    có layout      NIPS 3/3, ReWorld 9/7   Prime Agent 19.8s, ReWorld 30s
+
+Tức là chậm 2-4 lần để đổi lấy hai bảng THỪA. Nếu sau này cần bật lại, phải bật
+tường minh ở một chỗ, không phải để nó lọt vào theo import của module khác.
 
 Vì sao không dùng luôn `Table.extract()` của PyMuPDF: nó tìm vùng tốt nhưng
 lưới thô và nội dung ô vỡ. Đo trên Bảng 3 của bài NIPS 2017:
@@ -627,7 +640,18 @@ def build_table_element(
                     None,
                 )
                 if host is not None:
-                    host.content = [*host.content, *spans_to_inline_content(group)]
+                    # Dấu cách là bắt buộc: hai nhãn tiêu đề khác nhau gộp vào
+                    # cùng một ô mà không có dấu phân cách ra "Attn. passesExtra
+                    # cost" — một từ không tồn tại, và bản dịch sẽ dịch nó như
+                    # một từ. bbox cũng phải nới, nếu không ô vẫn mang bbox cũ
+                    # và mọi phép đo hình học sau đó (căn cột, thứ tự đọc) đọc
+                    # sai vị trí của nó.
+                    extra = spans_to_inline_content(group)
+                    if host.content and extra:
+                        host.content = [*host.content, InlineText(text=" "), *extra]
+                    else:
+                        host.content = [*host.content, *extra]
+                    host.bbox = BBox.hull([host.bbox, BBox(x0=gb[0], y0=gb[1], x1=gb[2], y1=gb[3])])
                     continue
 
             while colspan > 1 and any((r_idx, c_idx + k) in occupied for k in range(colspan)):
