@@ -422,6 +422,16 @@ def _infer_heading_level(text: str, font_size: float, body_font_size: float) -> 
         num_part = m.group(0).strip().rstrip(".")
         return min(6, len(num_part.split(".")))
 
+    # Số La Mã luôn là mục CẤP CAO NHẤT ("I. ...", "II. ...").
+    #
+    # Phải xét TRƯỚC nhánh dưới, và phải xét tường minh. Nhánh dưới khớp một
+    # chữ hoa đơn lẻ, nên nó nhận đúng "I.", "V.", "X." hoàn toàn do trùng hợp
+    # rồi trượt "II.", "III.", "IV." xuống nhánh đoán theo cỡ chữ. Kết quả trên
+    # một văn bản tiếng Việt thật: I -> cấp 1, II -> cấp 3, III -> cấp 3, tức là
+    # các mục ngang hàng nhau lại nằm ở ba cấp khác nhau, và cây tài liệu sai.
+    if HEADING_ROMAN_RE.match(text):
+        return 1
+
     m = HEADING_TITLED_RE.match(text)
     if m:
         num_part = m.group(1).strip().rstrip(".")

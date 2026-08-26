@@ -489,5 +489,32 @@ def test_block_font_size_takes_the_largest_span() -> None:
     assert blocks[0].font_size == pytest.approx(14.0)
 
 
+# --------------------------------------------------------------------------- #
+# Cấp heading
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["I. BAN ĐIỀU HÀNH GIẢI", "II. MỤC ĐÍCH", "III. NỘI DUNG", "IV. THỦ TỤC",
+     "V. LUẬT", "VIII. KHEN THƯỞNG", "X. PHỤ LỤC"],
+)
+def test_roman_numbered_sections_are_all_level_one(text: str) -> None:
+    """Mục đánh số La Mã đều ngang hàng nhau.
+
+    Luật cũ khớp MỘT chữ hoa đơn lẻ, nên nó nhận đúng "I.", "V.", "X." hoàn
+    toàn do trùng hợp rồi trượt "II.", "III.", "IV." xuống nhánh đoán theo cỡ
+    chữ. Trên một văn bản tiếng Việt thật: I -> cấp 1, II -> cấp 3, III -> cấp
+    3 — các mục ngang hàng nằm ở ba cấp khác nhau, và cây tài liệu sai.
+    """
+    assert _infer_heading_level(text, 14.0, 14.0) == 1
+
+
+def test_decimal_numbering_still_nests() -> None:
+    assert _infer_heading_level("3.1. Nội dung thi đấu", 14.0, 14.0) == 2
+    assert _infer_heading_level("3.2.1 Đội bóng", 14.0, 14.0) == 3
+    assert _infer_heading_level("1 Introduction", 14.0, 14.0) == 1
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
